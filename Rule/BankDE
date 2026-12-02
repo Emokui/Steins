@@ -10,6 +10,16 @@ DOMAIN,ota-bundles.lokalise.com
 DOMAIN-SUFFIX,app-ads-services.com
 DOMAIN,bunq-prod-model-storage-public.s3.eu-central-1.amazonaws.com
 DOMAIN-KEYWORD,bunq
+USER-AGENT,bunq*
+# XTB
+DOMAIN-SUFFIX,eu.verifysession.uxcam.com
+DOMAIN,survey.survicate.com
+DOMAIN-SUFFIX,x-station.eu
+DOMAIN,ota.lokalise.com
+DOMAIN-SUFFIX,xtb.com
+DOMAIN,api.ipify.org
+DOMAIN-KEYWORD,xtb
+USER-AGENT,xtb*
 # N26
 DOMAIN-SUFFIX,n26.com
 DOMAIN,cdn.number26.de
@@ -20,6 +30,7 @@ DOMAIN,images.ctfassets.net
 DOMAIN-SUFFIX,usercentrics.eu
 DOMAIN,beyondwickedmapping.org
 DOMAIN-KEYWORD,n26
+USER-AGENT,n26*
 # Coinbase
 DOMAIN,api.sprig.com
 DOMAIN,icanhazip.com
@@ -34,6 +45,7 @@ DOMAIN-SUFFIX,datadog.pool.ntp.org
 DOMAIN,d1dwhf283nul1c.cloudfront.net
 DOMAIN,asset-metadata-service-production.s3.amazonaws.com
 DOMAIN-KEYWORD,coinbase
+USER-AGENT,coinbase*
 # Satispay
 DOMAIN,lhhaad.skadsdkless.appsflyersdk.com
 DOMAIN,lhhaad.launches.appsflyersdk.com
@@ -44,6 +56,7 @@ DOMAIN-SUFFIX,ingest.de.sentry.io
 DOMAIN-SUFFIX,eu.amplitude.com
 DOMAIN-SUFFIX,satispay.com
 DOMAIN-KEYWORD,satispay
+USER-AGENT,satispay*
 # Transfergo
 DOMAIN,sdk.split.io
 DOMAIN,auth.split.io
@@ -61,6 +74,7 @@ DOMAIN,browser-intake-datadoghq.com
 DOMAIN,pod-18-sunco-ws.zendesk.com
 DOMAIN,sr-client-cfg.eu.amplitude.com
 DOMAIN-KEYWORD,transfergo
+USER-AGENT,transfergo*
 # Vodafone
 DOMAIN-SUFFIX,epdg.epc.mnc003.mcc262.pub.3gppnetwork.org
 DOMAIN-SUFFIX,epdg.epc.mnc002.mcc262.pub.3gppnetwork.org
