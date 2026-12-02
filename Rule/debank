@@ -14,6 +14,7 @@ DOMAIN-SUFFIX,appsflyersdk.com
 DOMAIN,cdn-settings.segment.com
 DOMAIN-SUFFIX,eu1.fullstory.com
 DOMAIN-KEYWORD,krak
+USER-AGENT,krak*
 # Bunq
 DOMAIN-SUFFIX,bunq.com
 DOMAIN,ota.lokalise.com
@@ -24,6 +25,16 @@ DOMAIN,ota-bundles.lokalise.com
 DOMAIN-SUFFIX,app-ads-services.com
 DOMAIN,bunq-prod-model-storage-public.s3.eu-central-1.amazonaws.com
 DOMAIN-KEYWORD,bunq
+USER-AGENT,bunq*
+# XTB
+DOMAIN-SUFFIX,eu.verifysession.uxcam.com
+DOMAIN,survey.survicate.com
+DOMAIN-SUFFIX,x-station.eu
+DOMAIN,ota.lokalise.com
+DOMAIN-SUFFIX,xtb.com
+DOMAIN,api.ipify.org
+DOMAIN-KEYWORD,xtb
+USER-AGENT,xtb*
 # N26
 DOMAIN-SUFFIX,n26.com
 DOMAIN,cdn.number26.de
@@ -34,25 +45,7 @@ DOMAIN,images.ctfassets.net
 DOMAIN-SUFFIX,usercentrics.eu
 DOMAIN,beyondwickedmapping.org
 DOMAIN-KEYWORD,n26
-# Bybit Eu
-DOMAIN-SUFFIX,bybit.eu
-DOMAIN,api3.byd3c3.com
-DOMAIN,api3.bybdc6.com
-DOMAIN-SUFFIX,bybit.com
-DOMAIN-SUFFIX,bycsi.com
-DOMAIN,api3.byabcde.com
-DOMAIN,api.wsot2022.com
-DOMAIN,ocsp.usertrust.com
-DOMAIN,content.byabcd.com
-DOMAIN,www.turingfraud.net
-DOMAIN-SUFFIX,nintendo.com
-DOMAIN,resources.triple.app
-DOMAIN,h64.online-metrix.net
-DOMAIN,api.ffbbbdc6d3c353211fe2ba39c9f744cd.com
-DOMAIN,sc-abtest.ffe390afd658c19dcbf707e0597b846d.de
-DOMAIN,sc-datasink.ffbbbdc6d3c353211fe2ba39c9f744cd.com
-DOMAIN,monitor-frontend-collector.ffbbbdc6d3c353211fe2ba39c9f744cd.com
-DOMAIN-KEYWORD,bybit
+USER-AGENT,n26*
 # Coinbase
 DOMAIN,api.sprig.com
 DOMAIN,icanhazip.com
@@ -67,34 +60,18 @@ DOMAIN-SUFFIX,datadog.pool.ntp.org
 DOMAIN,d1dwhf283nul1c.cloudfront.net
 DOMAIN,asset-metadata-service-production.s3.amazonaws.com
 DOMAIN-KEYWORD,coinbase
-# OKX EU
-DOMAIN-SUFFIX,okx.com
-DOMAIN,dkapi.geetest.com
-DOMAIN,api.onesignal.com
-DOMAIN,www.gnmobile2.com
-DOMAIN,www.gnmobile1.com
-DOMAIN,static.coinall.ltd
-DOMAIN-SUFFIX,zimperium.com
-DOMAIN,toblog.tobsnssdk.com
-DOMAIN-SUFFIX,cloudfront.net
-DOMAIN,contendvc.cnouyi.pizza
-DOMAIN-SUFFIX,com.eo.dnse4.com
-DOMAIN-SUFFIX,online-metrix.net
-DOMAIN,vod-license-m.bytepluscdn.com
-DOMAIN,videocloud-i18n.byteplusvod.com
-DOMAIN-SUFFIX,eu-central-1.aliyuncs.com
-DOMAIN,securedata.eu1.aws.prod.e6tech.net
-DOMAIN-KEYWORD,okx
+USER-AGENT,coinbase*
 # Satispay
 DOMAIN,lhhaad.skadsdkless.appsflyersdk.com
 DOMAIN,lhhaad.launches.appsflyersdk.com
 DOMAIN-SUFFIX,s3.eu-west-1.amazonaws.com
 DOMAIN-SUFFIX,eu-west-1.token.awswaf.com
 DOMAIN-SUFFIX,eu-west-1.sdk.awswaf.com
-DOMAIN-SUFFIX,sr-client-cfg.eu.amplitude.com
 DOMAIN-SUFFIX,ingest.de.sentry.io
+DOMAIN-SUFFIX,eu.amplitude.com
 DOMAIN-SUFFIX,satispay.com
 DOMAIN-KEYWORD,satispay
+USER-AGENT,satispay*
 # Transfergo
 DOMAIN,sdk.split.io
 DOMAIN,auth.split.io
@@ -112,6 +89,7 @@ DOMAIN,browser-intake-datadoghq.com
 DOMAIN,pod-18-sunco-ws.zendesk.com
 DOMAIN,sr-client-cfg.eu.amplitude.com
 DOMAIN-KEYWORD,transfergo
+USER-AGENT,transfergo*
 # Vodafone
 DOMAIN-SUFFIX,epdg.epc.mnc003.mcc262.pub.3gppnetwork.org
 DOMAIN-SUFFIX,epdg.epc.mnc002.mcc262.pub.3gppnetwork.org
