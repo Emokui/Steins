@@ -22,8 +22,10 @@ USER-AGENT,Monzo*
 DOMAIN-SUFFIX,sumup.io
 DOMAIN-SUFFIX,sumup.net
 DOMAIN-SUFFIX,sumup.com
+DOMAIN,logos.ntropy.com
 DOMAIN,api.eu.iterable.com
 DOMAIN,sumup-92784.zendesk.com
+DOMAIN-SUFFIX,fra.meilisearch.io
 DOMAIN,pod-31-sunco-ws.zendesk.com
 DOMAIN-KEYWORD,sumup
 USER-AGENT,sumup*
