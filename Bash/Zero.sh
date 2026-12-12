@@ -6588,7 +6588,7 @@ acme_cf_issue_with_token() {
         else
             unset CF_Account_ID
         fi
-        acme_exec --issue --dns dns_cf -k ec-256 "${issue_args[@]}"
+        acme_exec --issue --dns dns_cf -k ec-384 "${issue_args[@]}"
     )
 }
 
@@ -6760,7 +6760,7 @@ acme_issue_standalone() {
 
     acme_ensure_cert_path
     acme_standalone_should_listen_v6 "$domain" && listen_args=(--listen-v6)
-    acme_exec --issue -d "$domain" --standalone -k ec-256 ${listen_args[@]+"${listen_args[@]}"} --pre-hook "$ACME_PORT80_OPEN_HOOK" --post-hook "$ACME_PORT80_CLOSE_HOOK" || issue_rc=$?
+    acme_exec --issue -d "$domain" --standalone -k ec-384 ${listen_args[@]+"${listen_args[@]}"} --pre-hook "$ACME_PORT80_OPEN_HOOK" --post-hook "$ACME_PORT80_CLOSE_HOOK" || issue_rc=$?
     case "$issue_rc" in
         0) ;;
         2) echo -e "${YELLOW}现有证书尚未到续期时间，将继续安装现有证书${PLAIN}" ;;
