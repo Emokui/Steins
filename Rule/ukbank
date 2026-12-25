@@ -156,6 +156,24 @@ DOMAIN,ingress.eu2.rum-ingress-coralogix.com
 DOMAIN-SUFFIX,tide.co
 DOMAIN-KEYWORD,tide
 USER-AGENT,tide*
+# Transfergo
+DOMAIN,sdk.split.io
+DOMAIN,auth.split.io
+DOMAIN,events.split.io
+DOMAIN,ota.lokalise.com
+DOMAIN,streaming.split.io
+DOMAIN,gs.eu.amplitude.com
+DOMAIN,sdk.fra-02.braze.eu
+DOMAIN,dust.fra-02.braze.eu
+DOMAIN-SUFFIX,transfergo.com
+DOMAIN,3.datadog.pool.ntp.org
+DOMAIN,transfergo.zendesk.com
+DOMAIN,api.lab.eu.amplitude.com
+DOMAIN,browser-intake-datadoghq.com
+DOMAIN,pod-18-sunco-ws.zendesk.com
+DOMAIN,sr-client-cfg.eu.amplitude.com
+DOMAIN-KEYWORD,transfergo
+USER-AGENT,transfergo*
 # Paypal
 DOMAIN,edge.paypal-ads.com
 DOMAIN,3.datadog.pool.ntp.org
