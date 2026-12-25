@@ -177,6 +177,21 @@ DOMAIN,pod-18-sunco-ws.zendesk.com
 DOMAIN,sr-client-cfg.eu.amplitude.com
 DOMAIN-KEYWORD,transfergo
 USER-AGENT,transfergo*
+# Coinbase
+DOMAIN,api.sprig.com
+DOMAIN,icanhazip.com
+DOMAIN,ocsp.godaddy.com
+DOMAIN-SUFFIX,sardine.ai
+DOMAIN,use1-turn.fpjs.io
+DOMAIN-SUFFIX,coinbase.com
+DOMAIN,widgets.marqeta.com
+DOMAIN-SUFFIX,riskified.com
+DOMAIN-SUFFIX,cloudinary.com
+DOMAIN-SUFFIX,datadog.pool.ntp.org
+DOMAIN,d1dwhf283nul1c.cloudfront.net
+DOMAIN,asset-metadata-service-production.s3.amazonaws.com
+DOMAIN-KEYWORD,coinbase
+USER-AGENT,coinbase*
 # Paypal
 DOMAIN,edge.paypal-ads.com
 DOMAIN,3.datadog.pool.ntp.org
