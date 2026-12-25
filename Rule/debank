@@ -46,21 +46,6 @@ DOMAIN-SUFFIX,usercentrics.eu
 DOMAIN,beyondwickedmapping.org
 DOMAIN-KEYWORD,n26
 USER-AGENT,n26*
-# Coinbase
-DOMAIN,api.sprig.com
-DOMAIN,icanhazip.com
-DOMAIN,ocsp.godaddy.com
-DOMAIN-SUFFIX,sardine.ai
-DOMAIN,use1-turn.fpjs.io
-DOMAIN-SUFFIX,coinbase.com
-DOMAIN,widgets.marqeta.com
-DOMAIN-SUFFIX,riskified.com
-DOMAIN-SUFFIX,cloudinary.com
-DOMAIN-SUFFIX,datadog.pool.ntp.org
-DOMAIN,d1dwhf283nul1c.cloudfront.net
-DOMAIN,asset-metadata-service-production.s3.amazonaws.com
-DOMAIN-KEYWORD,coinbase
-USER-AGENT,coinbase*
 # Satispay
 DOMAIN,lhhaad.skadsdkless.appsflyersdk.com
 DOMAIN,lhhaad.launches.appsflyersdk.com
