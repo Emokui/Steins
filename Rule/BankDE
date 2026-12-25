@@ -57,24 +57,6 @@ DOMAIN-SUFFIX,eu.amplitude.com
 DOMAIN-SUFFIX,satispay.com
 DOMAIN-KEYWORD,satispay
 USER-AGENT,satispay*
-# Transfergo
-DOMAIN,sdk.split.io
-DOMAIN,auth.split.io
-DOMAIN,events.split.io
-DOMAIN,ota.lokalise.com
-DOMAIN,streaming.split.io
-DOMAIN,gs.eu.amplitude.com
-DOMAIN,sdk.fra-02.braze.eu
-DOMAIN,dust.fra-02.braze.eu
-DOMAIN-SUFFIX,transfergo.com
-DOMAIN,3.datadog.pool.ntp.org
-DOMAIN,transfergo.zendesk.com
-DOMAIN,api.lab.eu.amplitude.com
-DOMAIN,browser-intake-datadoghq.com
-DOMAIN,pod-18-sunco-ws.zendesk.com
-DOMAIN,sr-client-cfg.eu.amplitude.com
-DOMAIN-KEYWORD,transfergo
-USER-AGENT,transfergo*
 # Vodafone
 DOMAIN-SUFFIX,epdg.epc.mnc003.mcc262.pub.3gppnetwork.org
 DOMAIN-SUFFIX,epdg.epc.mnc002.mcc262.pub.3gppnetwork.org
