@@ -8,6 +8,12 @@ BLUE=$'\033[0;34m'
 RED=$'\033[0;31m'
 PLAIN=$'\033[0m'
 
+zero_load_os_release() {
+    # 由目标机的发行版提供，保留其原生引号与变量展开规则。
+    # shellcheck disable=SC1091
+    source /etc/os-release
+}
+
 check_supported_system() {
     local os_id arch
 
@@ -16,7 +22,7 @@ check_supported_system() {
         return 1
     fi
 
-    source /etc/os-release
+    zero_load_os_release
     os_id="${ID:-}"
     case "$os_id" in
         debian|ubuntu) ;;
@@ -44,9 +50,9 @@ fi
 check_supported_system || exit 1
 
 get_root_home() {
-    local user uid dir home=""
+    local user dir home=""
     if [[ -r /etc/passwd ]]; then
-        while IFS=: read -r user _ uid _ _ dir _; do
+        while IFS=: read -r user _ _ _ _ dir _; do
             if [[ "$user" == "root" ]]; then
                 home="$dir"
                 break
@@ -128,6 +134,15 @@ valid_list_index() {
     [[ "$value" =~ ^[1-9][0-9]*$ && ${#value} -le ${#count} ]] && (( value <= count ))
 }
 
+# 接收由 Bash 展开的路径，兼容未编译 compgen 的环境。
+zero_any_path_exists() {
+    local path
+    for path in "$@"; do
+        [[ -e "$path" || -L "$path" ]] && return 0
+    done
+    return 1
+}
+
 show_invalid_option() {
     local message="${1:-无效选项}"
     local delay="${2:-0.5}"
@@ -179,7 +194,8 @@ zero_random_uuid() {
 
 ssh_ensure_run_dir() {
     [[ -d /run/sshd ]] && return 0
-    install -d -m 0755 -o root -g root /run/sshd 2>/dev/null || mkdir -p -m 0755 /run/sshd 2>/dev/null || true
+    install -d -m 0755 -o root -g root /run/sshd 2>/dev/null && return 0
+    { mkdir -p /run && mkdir -m 0755 /run/sshd; } 2>/dev/null || true
 }
 
 get_sshd_effective_option() {
@@ -204,12 +220,15 @@ update_sshd_option() {
             grep -Eqi "^[#[:space:]]*${option}([[:space:]]+|=)" "$f" 2>/dev/null || continue
             tmp_file=$(mktemp "${f}.zero.XXXXXX") || return 1
             chmod --reference="$f" "$tmp_file" 2>/dev/null || chmod 644 "$tmp_file"
-            awk -v k="$option" '
+            if ! awk -v k="$option" '
                 BEGIN { lk = tolower(k); in_match = 0 }
                 tolower($1) == "match" { in_match = 1 }
                 !in_match && tolower($0) ~ ("^[#[:space:]]*" lk "([[:space:]]+|=)") { next }
                 { print }
-            ' "$f" > "$tmp_file" && mv -f "$tmp_file" "$f" || { rm -f "$tmp_file"; return 1; }
+            ' "$f" > "$tmp_file" || ! mv -f "$tmp_file" "$f"; then
+                rm -f "$tmp_file"
+                return 1
+            fi
         done
     fi
 
@@ -418,23 +437,21 @@ ssh_root_login_label() {
 }
 
 zero_port_is_listening() {
-    local port="$1" proto="${2:-tcp}"
+    local port="$1" proto="${2:-tcp}" flag="-lnt"
+    [[ "$proto" == "udp" ]] && flag="-lnu"
+    [[ "$proto" == "both" ]] && flag="-lntu"
+    # 读完输出，避免 pipefail 将上游 SIGPIPE 误判为端口空闲。
     if command -v ss >/dev/null 2>&1; then
-        case "$proto" in
-            udp)  ss -H -lnu "sport = :$port" 2>/dev/null | grep -q . ;;
-            both) ss -H -lntu "sport = :$port" 2>/dev/null | grep -q . ;;
-            *)    ss -H -lnt "sport = :$port" 2>/dev/null | grep -q . ;;
-        esac
-        return $?
+        ss -H "$flag" "sport = :$port" 2>/dev/null | awk 'length {found=1} END {exit !found}'
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat "$flag" 2>/dev/null | awk -v port="$port" '$4 ~ ":" port "$" || $4 ~ "\\]:" port "$" {found=1} END {exit !found}'
+    else
+        return 2
     fi
-    if command -v netstat >/dev/null 2>&1; then
-        local flag="-lnt"
-        [[ "$proto" == "udp" ]] && flag="-lnu"
-        [[ "$proto" == "both" ]] && flag="-lntu"
-        netstat "$flag" 2>/dev/null | awk -v port="$port" '$4 ~ ":" port "$" || $4 ~ "\\]:" port "$" {found=1; exit} END {exit !found}'
-        return $?
-    fi
-    return 1
+    # 仅在查询成功且没有匹配项时返回 1，供 SSH 区分空闲和检测失败。
+    local rc=$? probe_rc=${PIPESTATUS[0]}
+    (( rc == 1 && probe_rc != 0 )) && return 2
+    return "$rc"
 }
 
 ssh_socket_unit_managed() {
@@ -646,39 +663,41 @@ linux_extract_kernel_version() {
 linux_filter_old_kernel_packages() {
     local current="${1:-$(uname -r 2>/dev/null)}" package version prot ref="" link_target
     local kind="" val="" dpkg_info_dir="${LINUX_DPKG_INFO_DIR:-/var/lib/dpkg/info}" proc1="${LINUX_PROC1_PATH:-/proc/1}"
-    local highest_stock="" highest_xanmod=""
+    local highest_stock="" highest_xanmod="" metadata
     local -a pkgs=() ii_images=() protected=("$current")
 
-    mapfile -t pkgs
+    mapfile -t pkgs || return 1
     (( ${#pkgs[@]} > 0 )) || return 0
+    [[ -n "$current" ]] || return 1
 
-    if command -v dpkg-query >/dev/null 2>&1; then
-        while IFS='|' read -r kind val; do
-            case "$kind" in
-                IMG) ii_images+=("$val") ;;
-                DEP) protected+=("$(linux_extract_kernel_version "$val")") ;;
-            esac
-        done < <(
-            dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Depends}\t${Pre-Depends}\n' 'linux-*' 2>/dev/null |
-                awk -F '\t' '
-                    $1 ~ /^ii/ {
-                        pkg = $2; sub(/:.*/, "", pkg)
-                        if (pkg ~ /^linux-image(-unsigned)?-[0-9]/ && pkg !~ /-dbg$/) {
-                            print "IMG|" pkg
-                        } else if (pkg !~ /^linux-(image|headers|modules|kbuild|support|tools|source|doc|perf)(-extra|-unsigned)?-[0-9]/) {
-                            all_deps = $3 "," $4
-                            n = split(all_deps, arr, /[,| \t]+/)
-                            for (i = 1; i <= n; i++) {
-                                d = arr[i]; sub(/:.*/, "", d)
-                                if (d ~ /^linux-(image|headers)(-unsigned)?-[0-9]/ && d !~ /-dbg$/) {
-                                    print "DEP|" d
-                                }
+    # 依赖列表必须完整。dpkg-query 可能先输出部分记录，再以非零状态退出。
+    metadata=$(
+        set -o pipefail
+        dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Depends}\t${Pre-Depends}\n' 'linux-*' 2>/dev/null |
+            awk -F '\t' '
+                $1 ~ /^ii/ {
+                    pkg = $2; sub(/:.*/, "", pkg)
+                    if (pkg ~ /^linux-image(-unsigned)?-[0-9]/ && pkg !~ /-dbg$/) {
+                        print "IMG|" pkg
+                    } else if (pkg !~ /^linux-(image|headers|modules|kbuild|support|tools|source|doc|perf)(-extra|-unsigned)?-[0-9]/) {
+                        all_deps = $3 "," $4
+                        n = split(all_deps, arr, /[,| \t]+/)
+                        for (i = 1; i <= n; i++) {
+                            d = arr[i]; sub(/:.*/, "", d)
+                            if (d ~ /^linux-(image|headers)(-unsigned)?-[0-9]/ && d !~ /-dbg$/) {
+                                print "DEP|" d
                             }
                         }
                     }
-                '
-        )
-    fi
+                }
+            '
+    ) || return 1
+    while IFS='|' read -r kind val; do
+        case "$kind" in
+            IMG) ii_images+=("$val") ;;
+            DEP) protected+=("$(linux_extract_kernel_version "$val")") ;;
+        esac
+    done <<< "$metadata"
 
     if (( ${#ii_images[@]} == 0 )); then
         for package in "${pkgs[@]}"; do
@@ -750,7 +769,7 @@ linux_clean_logs_and_tmp() {
     shift || true
     local -a tmp_dirs=("$@")
     (( ${#tmp_dirs[@]} > 0 )) || tmp_dirs=(/tmp /var/tmp)
-    local tmp_root entry base
+    local tmp_root entry base protected_entry
 
     if [[ -d "$log_dir" ]]; then
         find "$log_dir" -type f -name '*.log' \( -mtime +1 -o -size +50M \) -exec sh -c 'for f do : > "$f"; done' _ {} + 2>/dev/null || true
@@ -768,7 +787,8 @@ linux_clean_logs_and_tmp() {
             esac
             [[ -S "$entry" || -p "$entry" ]] && continue
             if [[ -d "$entry" && ! -L "$entry" ]]; then
-                find "$entry" \( -type s -o -type p -o -mmin -60 \) -print -quit 2>/dev/null | grep -q . && continue
+                protected_entry=$(find "$entry" \( -type s -o -type p -o -mmin -60 \) -print -quit 2>/dev/null) || continue
+                [[ -n "$protected_entry" ]] && continue
             fi
             rm -rf -- "$entry" 2>/dev/null || true
         done < <(find "$tmp_root" -mindepth 1 -maxdepth 1 -mmin +60 -print0 2>/dev/null)
@@ -776,7 +796,7 @@ linux_clean_logs_and_tmp() {
 }
 
 linux_clean() {
-    local current_kernel cache_dir
+    local current_kernel cache_dir old_kernel_list
     local -a old_kernel_pkgs=()
 
     clear
@@ -788,18 +808,19 @@ linux_clean() {
     fi
 
     echo -e "${YELLOW}正在清理旧内核...${PLAIN}"
-    current_kernel=$(uname -r)
-    echo -e "${BLUE}当前运行内核: ${GREEN}${current_kernel}${PLAIN}"
+    current_kernel=$(uname -r) || current_kernel=""
+    echo -e "${BLUE}当前运行内核: ${GREEN}${current_kernel:-未知}${PLAIN}"
 
-    if command -v dpkg-query >/dev/null 2>&1; then
-        mapfile -t old_kernel_pkgs < <(
+    if [[ -z "$current_kernel" ]] || ! command -v dpkg-query >/dev/null 2>&1 ||
+       ! old_kernel_list=$(
+            set -o pipefail
             dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null |
                 awk '$1 ~ /^(ii|rc)/ && $2 ~ /^linux-(image|headers|modules)(-extra|-unsigned)?-[0-9]/ { print $2 }' |
                 linux_filter_old_kernel_packages "$current_kernel"
-        )
-    fi
-
-    if (( ${#old_kernel_pkgs[@]} > 0 )); then
+        ); then
+        echo -e "${YELLOW}内核信息不完整，跳过旧内核清理${PLAIN}"
+    elif [[ -n "$old_kernel_list" ]]; then
+        mapfile -t old_kernel_pkgs <<< "$old_kernel_list" || return 1
         echo -e "${YELLOW}发现以下旧内核包:${PLAIN}"
         printf '  %s\n' "${old_kernel_pkgs[@]}"
         if ! ( umask 022; DEBIAN_FRONTEND=noninteractive apt-get purge -y "${old_kernel_pkgs[@]}" >/dev/null 2>&1 ); then
@@ -849,7 +870,7 @@ reinstall_is_efi() {
 reinstall_check_sys() {
     reinstall_release=''
     if [[ -r /etc/os-release ]]; then
-        . /etc/os-release
+        zero_load_os_release
         case "${ID:-}" in
             debian|ubuntu) reinstall_release="$ID" ;;
         esac
@@ -861,8 +882,8 @@ reinstall_install_dependencies() {
     command -v openssl >/dev/null 2>&1 || missing_pkgs+=("openssl")
     command -v awk >/dev/null 2>&1 || missing_pkgs+=("gawk")
     if ! command -v wget >/dev/null 2>&1 ||
-       wget --help 2>&1 | grep -qi 'busybox' ||
-       wget --version 2>&1 | grep -qi 'busybox'; then
+       grep -qi 'busybox' <<< "$(wget --help 2>&1)" ||
+       grep -qi 'busybox' <<< "$(wget --version 2>&1)"; then
         missing_pkgs+=("wget")
     fi
     [[ -f "${REINSTALL_CA_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" ]] || missing_pkgs+=("ca-certificates")
@@ -885,16 +906,16 @@ reinstall_install_dependencies() {
 }
 
 reinstall_require_commands() {
-    local missing=0 cmd=''
+    local missing_cmd=0 cmd=''
     for cmd in "$@"; do
         if command -v "$cmd" >/dev/null 2>&1; then
             echo -e "[${GREEN}ok${PLAIN}]\t${cmd}"
         else
             echo -e "[${RED}missing${PLAIN}]\t${cmd}"
-            missing=1
+            missing_cmd=1
         fi
     done
-    [[ "$missing" -eq 0 ]] || {
+    [[ "$missing_cmd" -eq 0 ]] || {
         echo -e "${RED}缺少依赖，请先修复环境。${PLAIN}"
         exit 1
     }
@@ -973,7 +994,7 @@ reinstall_ipv6_prefix_to_netmask() {
 }
 
 reinstall_expand_ipv6() {
-    local ip="${1:-}" left='' right='' i=0 n_left=0 n_right=0 missing=0 part='' out=''
+    local ip="${1:-}" left='' right='' i=0 n_left=0 n_right=0 zero_groups=0 part='' out=''
     local -a lparts=() rparts=() full=()
     ip="${ip%%%*}"
     [[ -n "$ip" && "$ip" == *:* ]] || return 1
@@ -986,10 +1007,10 @@ reinstall_expand_ipv6() {
         [[ -n "$right" ]] && IFS=':' read -r -a rparts <<< "$right"
         n_left=${#lparts[@]}
         n_right=${#rparts[@]}
-        missing=$((8 - n_left - n_right))
-        (( missing >= 1 )) || return 1
+        zero_groups=$((8 - n_left - n_right))
+        (( zero_groups >= 1 )) || return 1
         (( n_left > 0 )) && full+=("${lparts[@]}")
-        for ((i = 0; i < missing; i++)); do
+        for ((i = 0; i < zero_groups; i++)); do
             full+=("0")
         done
         (( n_right > 0 )) && full+=("${rparts[@]}")
@@ -1109,7 +1130,8 @@ reinstall_find_family_iface() {
 
     while IFS= read -r cand; do
         cand="${cand%%@*}"
-        reinstall_is_candidate_nic "$cand" && "$pick_fn" "$cand" >/dev/null 2>&1 || continue
+        reinstall_is_candidate_nic "$cand" || continue
+        "$pick_fn" "$cand" >/dev/null 2>&1 || continue
         printf '%s\n' "$cand"
         return 0
     done < <(ip "$family" -o addr show scope global 2>/dev/null | awk '{print $2}')
@@ -2127,16 +2149,9 @@ reinstall_probe_apt_services() {
     fi
 }
 
-reinstall_write_post_install_script() {
-    local boot_work_dir="${1:-/tmp/boot}"
-    local target_dns='' network_blocks='' sysctl_block=''
-    mkdir -p "$boot_work_dir" || return 1
-    target_dns=$(reinstall_target_dns_list "$REINSTALL_EFFECTIVE_STACK")
-
-    case "$REINSTALL_EFFECTIVE_STACK" in
-        ipv4)
-            network_blocks=$(reinstall_build_ipv4_stanza "$REINSTALL_DNS_V4")
-            sysctl_block='append_disable_ipv6_sysctl() {
+reinstall_ipv4_sysctl_block() {
+    cat <<'EOF_ZERO_SYSCTL_BLOCK'
+append_disable_ipv6_sysctl() {
     cand_dev="$1"
     [ -n "$cand_dev" ] || return 0
     case "$seen_devs" in
@@ -2187,7 +2202,7 @@ export PATH
 TARGET_IFACE4="$iface4"
 TARGET_IFACE6="$iface6"
 EOF_IFPREUP_HDR
-cat >> /etc/network/if-pre-up.d/zero-disable-ipv6 <<'\''EOF_IFPREUP'\''
+cat >> /etc/network/if-pre-up.d/zero-disable-ipv6 <<'EOF_IFPREUP'
 PROC_IPV6_CONF="${ZERO_PROC_IPV6_CONF:-/proc/sys/net/ipv6/conf}"
 SYS_NET_DIR="${ZERO_SYS_NET_DIR:-/sys/class/net}"
 for k in all/disable_ipv6 default/disable_ipv6 lo/disable_ipv6; do
@@ -2225,13 +2240,26 @@ exit 0
 EOF_IFPREUP
 chmod 755 /etc/network/if-pre-up.d/zero-disable-ipv6
 mkdir -p /etc/udev/rules.d
-cat > /etc/udev/rules.d/90-zero-disable-ipv6.rules <<'\''EOF_UDEV'\''
+cat > /etc/udev/rules.d/90-zero-disable-ipv6.rules <<'EOF_UDEV'
 ACTION=="add|change", SUBSYSTEM=="net", DEVPATH!="/devices/virtual/*", ATTR{type}=="1", RUN+="/etc/network/if-pre-up.d/zero-disable-ipv6"
 EOF_UDEV
 chmod 644 /etc/udev/rules.d/90-zero-disable-ipv6.rules
 if [ -f /etc/dhcpcd.conf ]; then
     grep -Eq "^[[:space:]]*noipv6([[:space:]]|\$)" /etc/dhcpcd.conf || printf "\nnoipv6\nnoipv6rs\n" >> /etc/dhcpcd.conf
-fi'
+fi
+EOF_ZERO_SYSCTL_BLOCK
+}
+
+reinstall_write_post_install_script() {
+    local boot_work_dir="${1:-/tmp/boot}"
+    local target_dns='' network_blocks='' sysctl_block=''
+    mkdir -p "$boot_work_dir" || return 1
+    target_dns=$(reinstall_target_dns_list "$REINSTALL_EFFECTIVE_STACK")
+
+    case "$REINSTALL_EFFECTIVE_STACK" in
+        ipv4)
+            network_blocks=$(reinstall_build_ipv4_stanza "$REINSTALL_DNS_V4")
+            sysctl_block=$(reinstall_ipv4_sysctl_block) || return 1
             ;;
         ipv6)
             network_blocks=$(reinstall_build_ipv6_stanza "1" "$REINSTALL_DNS_V6")
@@ -2447,26 +2475,31 @@ reinstall_validate_target_disk() {
     return 0
 }
 
+# 只清理本次创建的工作目录和 GRUB 临时文件，保留父目录中的同名文件。
+reinstall_cleanup_stage() {
+    [[ -n "${grub_tmp:-}" ]] && rm -f -- "$grub_tmp"
+    if [[ "${reinstall_stage:-}" == /* && "${reinstall_stage##*/}" == zero-reinstall.???????? ]]; then
+        rm -rf -- "$reinstall_stage"
+    fi
+    return 0
+}
+
 reinstall_install_target_system() (
     local debian_version="$1" target_disk="$2"
     local boot_root="${REINSTALL_BOOT_DIR:-/boot}" tmp_root="${REINSTALL_TMP_ROOT:-}"
     local arch='' dist='' grub='' grub_dir='' grub_file='' grub_ver='' grub_backup=''
     local mirror_info='' mirror='' mirror_host='' mirror_folder='' wget_fam='-4' is_archive_mirror=0
-    local load_num='' cfg0='' cfg1='' cfg2='' tmp_cfg='' insert_grub=''
+    local load_num='' cfg0='' cfg1='' cfg2='' insert_grub=''
     local existing_kpath='' grub_boot_prefix='' linux_kernel='' linux_img=''
     local installer_mac='' bootif_opt='' console_opts='' add_option='' boot_option=''
     local vmlinuz_grub_path='' initrd_grub_path='' grub_target='' grub_bootdev=''
     local root_password_hash='' partman_early_command=''
     local apt_non_free_firmware_line='' apt_services_line='' efi_partman_lines=''
     local pkgsel_packages='' netcfg_preseed_block='' tmp_avail_kb=''
+    local read_grub grub_new boot_work_dir extract_work_dir overlay_gz initrd_dl vmlinuz_dl
+    # EXIT 钩子在子进程中读取这两个路径。
     grub_tmp=''
-    read_grub=''
-    grub_new=''
-    boot_work_dir=''
-    extract_work_dir=''
-    overlay_gz=''
-    initrd_dl=''
-    vmlinuz_dl=''
+    reinstall_stage=''
 
     if [[ -z "$tmp_root" ]]; then
         tmp_avail_kb=$(df -Pk /tmp 2>/dev/null | awk 'NR == 2 {print $4}')
@@ -2575,26 +2608,16 @@ d-i partman-partitioning/default_label string gpt'
     fi
 
     mkdir -p "$tmp_root" || exit 1
-    read_grub="${tmp_root}/grub.read"
-    grub_new="${tmp_root}/grub.new"
-    boot_work_dir="${tmp_root}/boot"
-    extract_work_dir="${tmp_root}/initrd.extract"
-    overlay_gz="${tmp_root}/initrd.overlay.gz"
-    initrd_dl="${tmp_root}/initrd.img"
-    vmlinuz_dl="${tmp_root}/vmlinuz"
-
-    cleanup_reinstall_stage() {
-        [[ -n "${grub_tmp:-}" ]] && rm -f -- "$grub_tmp"
-        [[ -n "${boot_work_dir:-}" ]] && rm -rf -- "$boot_work_dir"
-        [[ -n "${extract_work_dir:-}" ]] && rm -rf -- "$extract_work_dir"
-        [[ -n "${overlay_gz:-}" ]] && rm -f -- "$overlay_gz"
-        [[ -n "${initrd_dl:-}" ]] && rm -f -- "$initrd_dl"
-        [[ -n "${vmlinuz_dl:-}" ]] && rm -f -- "$vmlinuz_dl"
-        [[ -n "${read_grub:-}" ]] && rm -f -- "$read_grub"
-        [[ -n "${grub_new:-}" ]] && rm -f -- "$grub_new"
-        return 0
-    }
-    trap cleanup_reinstall_stage EXIT
+    tmp_root=$(CDPATH='' cd -- "$tmp_root" && pwd -P) || exit 1
+    reinstall_stage=$(mktemp -d "${tmp_root%/}/zero-reinstall.XXXXXXXX") || exit 1
+    trap reinstall_cleanup_stage EXIT
+    read_grub="$reinstall_stage/grub.read"
+    grub_new="$reinstall_stage/grub.new"
+    boot_work_dir="$reinstall_stage/boot"
+    extract_work_dir="$reinstall_stage/initrd.extract"
+    overlay_gz="$reinstall_stage/initrd.overlay.gz"
+    initrd_dl="$reinstall_stage/initrd.img"
+    vmlinuz_dl="$reinstall_stage/vmlinuz"
 
     wget "$wget_fam" --timeout=30 --tries=3 -qO "$initrd_dl" "${mirror}/dists/${dist}/main/installer-${arch}/current/images/netboot/debian-installer/${arch}/initrd.gz" || {
         echo -e "${RED}下载 initrd (${arch}) 失败。${PLAIN}"
@@ -2646,10 +2669,10 @@ d-i partman-partitioning/default_label string gpt'
     elif [[ "$load_num" -gt 1 ]]; then
         cfg0=$(awk '/^[[:space:]]*menuentry[[:space:]]/ {print NR; exit}' "$read_grub")
         cfg2=$(awk '/^[[:space:]]*menuentry[[:space:]]/ {c++; if (c == 2) {print NR; exit}}' "$read_grub")
-        cfg1=''
-        for tmp_cfg in $(awk '/}/ {print NR}' "$read_grub"); do
-            [[ "$tmp_cfg" -gt "$cfg0" && "$tmp_cfg" -lt "$cfg2" ]] && cfg1="$tmp_cfg"
-        done
+        cfg1=$(awk -v first="$cfg0" -v second="$cfg2" '
+            NR > first && NR < second && /}/ { last = NR }
+            END { print last }
+        ' "$read_grub")
         [[ -n "$cfg1" ]] || {
             echo -e "${RED}解析 GRUB 菜单失败。${PLAIN}"
             exit 1
@@ -2762,13 +2785,14 @@ d-i partman-partitioning/default_label string gpt'
        ! cat "$grub_new" >> "$grub_tmp" ||
        ! tail -n +"$insert_grub" "${grub_dir}/${grub_file}" >> "$grub_tmp" ||
        ! printf '\nset default="0"\nset timeout=5\n' >> "$grub_tmp" ||
-       ! reinstall_validate_grub_config "$grub_tmp"; then
+       ! REINSTALL_TMP_ROOT="$reinstall_stage" reinstall_validate_grub_config "$grub_tmp"; then
+        [[ ! -s "$reinstall_stage/grub-script-check.log" ]] || cat "$reinstall_stage/grub-script-check.log" >&2
         echo -e "${RED}生成或校验 GRUB 配置失败，原配置未修改。${PLAIN}"
         exit 1
     fi
 
-    rm -rf -- "$boot_work_dir" "$extract_work_dir" && mkdir -p "$boot_work_dir" "$extract_work_dir" || exit 1
-    if cpio --version 2>/dev/null | grep -qi 'gnu'; then
+    mkdir "$boot_work_dir" "$extract_work_dir" || exit 1
+    if grep -qi 'gnu' <<< "$(cpio --version 2>/dev/null)"; then
         (cd "$extract_work_dir" && gzip -dc "$initrd_dl" 2>/dev/null | cpio -idm --no-absolute-filenames 'var/lib/dpkg/info/netcfg.postinst' './var/lib/dpkg/info/netcfg.postinst' >/dev/null 2>&1) || true
     else
         (cd "$extract_work_dir" && gzip -dc "$initrd_dl" 2>/dev/null | cpio -idm 'var/lib/dpkg/info/netcfg.postinst' './var/lib/dpkg/info/netcfg.postinst' >/dev/null 2>&1) || true
@@ -2783,7 +2807,6 @@ d-i partman-partitioning/default_label string gpt'
         exit 1
     }
     rm -rf -- "$extract_work_dir"
-    extract_work_dir=''
 
     reinstall_write_apt_hook "$boot_work_dir" "$is_archive_mirror" || {
         echo -e "${RED}写入安装器 APT 钩子失败，原引导配置未修改。${PLAIN}"
@@ -2866,8 +2889,6 @@ EOF
         exit 1
     fi
     rm -rf -- "$boot_work_dir" "$overlay_gz"
-    boot_work_dir=''
-    overlay_gz=''
 
     if ! cp -f "$initrd_dl" "${boot_root}/zero-install-initrd.img" || ! cp -f "$vmlinuz_dl" "${boot_root}/zero-install-vmlinuz"; then
         echo -e "${RED}保存安装镜像失败，原引导配置未修改。${PLAIN}"
@@ -2916,7 +2937,7 @@ reinstall_debian() {
             echo -e " ${GREEN}2.${PLAIN} 仅 IPv4"
             echo -e " ${GREEN}3.${PLAIN} 仅 IPv6"
             echo -e " ${YELLOW}0.${PLAIN} 返回上级"
-            read -r -p "${BLUE} 请选择网络模式 [1-3, 回车默认 1]: ${PLAIN}" inline_choice || [[ -n "$inline_choice" ]] || return 1
+            read -r -p "${BLUE} 请选择网络模式 [0-3, 回车默认 1]: ${PLAIN}" inline_choice || [[ -n "$inline_choice" ]] || return 1
             inline_choice=$(trim_input "$inline_choice")
             [[ -z "$inline_choice" ]] && inline_choice='1'
             inline_choice=$(normalize_numeric_choice "$inline_choice")
@@ -2961,7 +2982,7 @@ reinstall_debian() {
     echo -e "${YELLOW} 目标磁盘: ${target_disk:-未检测到}${PLAIN}"
     echo -e "${YELLOW} 重装后 SSH 端口将保持为: ${REINSTALL_SSH_PORT}${PLAIN}"
     echo -e "${YELLOW} 默认 DNS: ${target_dns}${PLAIN}"
-    echo -e "${YELLOW} 输入 YES 后将写入安装引导并自动重启。${PLAIN}"
+    echo -e "${RED} 重装将清空目标磁盘，写入安装引导并自动重启。${PLAIN}"
     read -r -p " 输入「YES」确认开始重装，其它键取消: " confirm
     [[ "$confirm" == "YES" ]] || {
         echo -e "${YELLOW} 已取消重装。${PLAIN}"
@@ -3104,7 +3125,7 @@ tz_is_valid() {
     local tz="$1"
     [[ -n "$tz" && "$tz" != /* && "$tz" != *..* && ! "$tz" =~ [[:space:]] ]] || return 1
     [[ -f "/usr/share/zoneinfo/$tz" ]] && return 0
-    timedatectl list-timezones 2>/dev/null | grep -Fxq -- "$tz"
+    grep -Fxq -- "$tz" <<< "$(timedatectl list-timezones 2>/dev/null)"
 }
 
 tz_get_system() {
@@ -3236,9 +3257,11 @@ change_timezone() {
                     for i in "${!lines[@]}"; do
                         echo -e "  ${GREEN}$((i+1)).${PLAIN} ${lines[$i]}"
                     done
+                    echo -e "  ${YELLOW}0.${PLAIN} 返回上级"
                     echo -e "${BLUE}==========================${PLAIN}"
 
                     tz_idx=$(read_menu_choice "请选择编号: ") || return 1
+                    [[ "$tz_idx" == 0 ]] && continue
                     if valid_list_index "$tz_idx" "${#lines[@]}"; then
                         sel_tz="${lines[$((tz_idx-1))]}"
                         tz_apply "$sel_tz" 1
@@ -3340,10 +3363,10 @@ ip_priority_write_config() {
         } >> "$temp_file" || { rm -f "$temp_file"; return 1; }
     fi
 
-    chmod 644 "$temp_file" && mv -f "$temp_file" "$conf" || {
+    if ! chmod 644 "$temp_file" || ! mv -f "$temp_file" "$conf"; then
         rm -f "$temp_file"
         return 1
-    }
+    fi
 }
 
 set_ip_priority() {
@@ -3443,12 +3466,13 @@ bbr_prompt_reboot() {
 }
 
 bbr_xanmod_installed() {
-    if compgen -G '/boot/vmlinuz-*' >/dev/null 2>&1; then
-        compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null 2>&1
+    if zero_any_path_exists /boot/vmlinuz-*; then
+        zero_any_path_exists /boot/vmlinuz-*xanmod*
         return $?
     fi
     command -v dpkg-query >/dev/null 2>&1 || return 1
-    dpkg-query -W -f='${db:Status-Abbrev}\n' 'linux-image-*xanmod*' 2>/dev/null | grep -q '^ii'
+    dpkg-query -W -f='${db:Status-Abbrev}\n' 'linux-image-*xanmod*' 2>/dev/null |
+        awk '/^ii/ {found=1} END {exit !found}'
 }
 
 bbr_read_sysctl_val() {
@@ -3765,9 +3789,10 @@ bbr_detect_bandwidth() {
                 echo "$((idx + 1)). ${presets[$idx]} Mbps" >&2
             done
             echo "10. 自定义输入" >&2
-            read -r -p "请输入选择 [6]: " preset_choice || return 2
-            preset_choice=$(trim_input "$preset_choice")
+            echo "0. 取消调优" >&2
+            preset_choice=$(read_menu_choice "请输入选择 [6]: ") || return 2
             preset_choice=${preset_choice:-6}
+            [[ "$preset_choice" == 0 ]] && return 2
             if [[ "$preset_choice" =~ ^[1-9]$ ]]; then
                 echo "${presets[$((preset_choice - 1))]}"
             elif [[ "$preset_choice" == "10" ]]; then
@@ -4118,11 +4143,11 @@ EOF
     actual_qdisc="${bbr_status[2]}"
     available_cc="${bbr_status[3]}"
 
-    if [[ "$actual_qdisc" == "fq" && "$actual_cc" == "bbr" ]] && echo "$available_cc" | grep -qw bbr; then
+    if [[ "$actual_qdisc" == "fq" && "$actual_cc" == "bbr" ]] && grep -qw bbr <<< "$available_cc"; then
         if [[ "$bbr_arch" == "arm64" ]]; then
             echo -e "${GREEN}✓ fq + bbr 已启用，当前使用 ARM64 原生内核${PLAIN}"
             echo -e "配置说明: ${GREEN}${profile_label}${PLAIN} / ${GREEN}${buffer_mb}MB${PLAIN} 缓冲区（${GREEN}${detected_bandwidth} Mbps${PLAIN} 带宽）"
-        elif echo "$current_kernel" | grep -qi 'xanmod'; then
+        elif grep -qi 'xanmod' <<< "$current_kernel"; then
             echo -e "${GREEN}✓ fq + bbr 已启用，当前运行内核为 XanMod${PLAIN}"
             echo -e "配置说明: ${GREEN}${profile_label}${PLAIN} / ${GREEN}${buffer_mb}MB${PLAIN} 缓冲区（${GREEN}${detected_bandwidth} Mbps${PLAIN} 带宽）"
         else
@@ -4155,7 +4180,7 @@ bbr_install_xanmod_kernel() {
     fi
 
     if [[ -r /etc/os-release ]]; then
-        . /etc/os-release
+        zero_load_os_release
         if [[ "$ID" != "debian" && "$ID" != "ubuntu" ]]; then
             bbr_fail_and_pause "错误: 仅支持 Debian 和 Ubuntu"
             return 1
@@ -4218,13 +4243,13 @@ bbr_install_xanmod_kernel() {
         return 1
     fi
 
-    echo "deb [signed-by=${BBR_KEYRING}] http://deb.xanmod.org ${distro_codename} main" > "$BBR_REPO_FILE" &&
-        chmod 0644 "$BBR_REPO_FILE" || {
+    if ! echo "deb [signed-by=${BBR_KEYRING}] http://deb.xanmod.org ${distro_codename} main" > "$BBR_REPO_FILE" ||
+        ! chmod 0644 "$BBR_REPO_FILE"; then
         rm -f "$BBR_REPO_FILE"
         (( had_xanmod == 0 )) && rm -f "$BBR_KEYRING"
         bbr_fail_and_pause "写入 XanMod 软件源失败"
         return 1
-    }
+    fi
 
     echo -e "${YELLOW}正在检测 CPU 支持的最优内核版本...${PLAIN}"
     local version package_name package_hint
@@ -4549,6 +4574,11 @@ dns_is_valid_ip() {
     dns_is_valid_ipv4 "$ip" || dns_is_valid_ipv6 "$ip"
 }
 
+dns_has_global_ipv4_addr() {
+    ip -4 -o addr show scope global 2>/dev/null |
+        awk '!/inet[[:space:]]+(0\.|127\.|169\.254\.)/ {found=1} END {exit !found}'
+}
+
 dns_has_ipv4() {
     command -v ip >/dev/null 2>&1 || return 2
     local route_out="" first_line="" src_ip="" def_v4=""
@@ -4563,11 +4593,11 @@ dns_has_ipv4() {
             esac
             return 0
         fi
-        ip -4 -o addr show scope global 2>/dev/null | grep -Evq 'inet[[:space:]]+(0\.|127\.|169\.254\.)'
-        return $?
+    else
+        def_v4=$(ip -4 route show default 2>/dev/null | grep -Ev '^[[:space:]]*(unreachable|prohibit|blackhole|throw)|(^|[[:space:]])dev[[:space:]]+lo([[:space:]]|$)' || true)
+        [[ -n "$def_v4" ]] || return 1
     fi
-    def_v4=$(ip -4 route show default 2>/dev/null | grep -Ev '^[[:space:]]*(unreachable|prohibit|blackhole|throw)|(^|[[:space:]])dev[[:space:]]+lo([[:space:]]|$)' || true)
-    [[ -n "$def_v4" ]] && ip -4 -o addr show scope global 2>/dev/null | grep -Evq 'inet[[:space:]]+(0\.|127\.|169\.254\.)'
+    dns_has_global_ipv4_addr
 }
 
 dns_has_ipv6() {
@@ -4584,11 +4614,12 @@ dns_has_ipv6() {
             esac
             return 0
         fi
-        ip -6 -o addr show scope global 2>/dev/null | grep -Evq '(^|[[:space:]])(tentative|dadfailed)([[:space:]]|$)'
-        return $?
+    else
+        def_v6=$(ip -6 route show default 2>/dev/null | grep -Ev '^[[:space:]]*(unreachable|prohibit|blackhole|throw)|(^|[[:space:]])dev[[:space:]]+lo([[:space:]]|$)' || true)
+        [[ -n "$def_v6" ]] || return 1
     fi
-    def_v6=$(ip -6 route show default 2>/dev/null | grep -Ev '^[[:space:]]*(unreachable|prohibit|blackhole|throw)|(^|[[:space:]])dev[[:space:]]+lo([[:space:]]|$)' || true)
-    [[ -n "$def_v6" ]] && ip -6 -o addr show scope global 2>/dev/null | grep -Evq '(^|[[:space:]])(tentative|dadfailed)([[:space:]]|$)'
+    ip -6 -o addr show scope global 2>/dev/null |
+        awk '!/(^|[[:space:]])(tentative|dadfailed)([[:space:]]|$)/ {found=1} END {exit !found}'
 }
 
 dns_detect_stack() {
@@ -4664,7 +4695,11 @@ dns_replace_resolv() {
     if [[ -L "$source" ]]; then
         link_target=$(readlink "$source") || return 1
         temp=$(mktemp "$conf_dir/.resolv.link.XXXXXX") || return 1
-        ln -sfn "$link_target" "$temp" && mv -f "$temp" "$DNS_RESOLV_CONF" || { rm -f "$temp"; ln -sfn "$link_target" "$DNS_RESOLV_CONF"; }
+        if ln -sfn "$link_target" "$temp" && mv -f "$temp" "$DNS_RESOLV_CONF"; then
+            return 0
+        fi
+        rm -f "$temp"
+        ln -sfn "$link_target" "$DNS_RESOLV_CONF"
         return $?
     fi
     temp=$(mktemp "$conf_dir/.resolv.zero.XXXXXX") || return 1
@@ -4703,17 +4738,21 @@ dns_restore_managed_conf() {
     elif [[ -f "$conf_path" ]] && LC_ALL=C grep -Eq '^[[:space:]]*# BEGIN Zero\.sh DNS[[:space:]]*$' "$conf_path" 2>/dev/null; then
         tmp_conf=$(mktemp "${conf_path}.zero.XXXXXX") || return 1
         chmod --reference="$conf_path" "$tmp_conf" 2>/dev/null || chmod 644 "$tmp_conf"
-        LC_ALL=C awk '
+        if ! LC_ALL=C awk '
             /^[[:space:]]*# BEGIN Zero\.sh DNS[[:space:]]*$/ { in_zero = 1; next }
             in_zero { if (/^[[:space:]]*# END Zero\.sh DNS[[:space:]]*$/) in_zero = 0; next }
             { print }
-        ' "$conf_path" > "$tmp_conf" && mv -f "$tmp_conf" "$conf_path" || { rm -f "$tmp_conf"; return 1; }
+        ' "$conf_path" > "$tmp_conf" || ! mv -f "$tmp_conf" "$conf_path"; then
+            rm -f "$tmp_conf"
+            return 1
+        fi
         DNS_SUB_RESTORED=1
     fi
 }
 
 dns_sync_dhclient() {
     local v4_csv="$1" v6_csv="$2"
+    local quote_escape="'\\''"
     shift 2
     local conf_path conf_dir backup_file hook_dir hook_file tmp_conf tmp_hook esc_resolv ns
 
@@ -4765,26 +4804,33 @@ dns_sync_dhclient() {
         return 1
     fi
 
-    esc_resolv="${DNS_RESOLV_CONF//\'/\'\\\'\'}"
+    esc_resolv=${DNS_RESOLV_CONF//\'/"$quote_escape"}
     tmp_hook=$(mktemp "${hook_file}.zero.XXXXXX") || { rm -f "$tmp_conf"; return 1; }
     chmod 644 "$tmp_hook"
     {
         printf '# Managed by Zero.sh\nmake_resolv_conf() {\n'
         printf "    if [ -L '%s' ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then\n        return 0\n    fi\n" "$esc_resolv"
         printf "    _zero_r='%s'\n" "$esc_resolv"
-        printf '    _zero_t="${_zero_r}.dhclient.$$"\n    {\n'
+        cat <<'EOF_ZERO_DHCLIENT_BEGIN'
+    _zero_t="${_zero_r}.dhclient.$$"
+    {
+EOF_ZERO_DHCLIENT_BEGIN
         printf "        printf '# Managed by Zero.sh\\n'\n"
         for ns in "$@"; do
             printf "        printf 'nameserver %s\\n'\n" "$ns"
         done
-        printf '    } > "$_zero_t" 2>/dev/null && chmod 644 "$_zero_t" 2>/dev/null && mv -f "$_zero_t" "$_zero_r" 2>/dev/null || rm -f "$_zero_t" 2>/dev/null\n'
-        printf '    unset _zero_r _zero_t\n    return 0\n}\n'
+        cat <<'EOF_ZERO_DHCLIENT_END'
+    } > "$_zero_t" 2>/dev/null && chmod 644 "$_zero_t" 2>/dev/null && mv -f "$_zero_t" "$_zero_r" 2>/dev/null || rm -f "$_zero_t" 2>/dev/null
+    unset _zero_r _zero_t
+    return 0
+}
+EOF_ZERO_DHCLIENT_END
     } > "$tmp_hook" || { rm -f "$tmp_conf" "$tmp_hook"; return 1; }
 
-    mv -f "$tmp_conf" "$conf_path" && mv -f "$tmp_hook" "$hook_file" || {
+    if ! mv -f "$tmp_conf" "$conf_path" || ! mv -f "$tmp_hook" "$hook_file"; then
         rm -f "$tmp_conf" "$tmp_hook"
         return 1
-    }
+    fi
 }
 
 dns_sync_dhcpcd() {
@@ -4805,7 +4851,7 @@ dns_sync_dhcpcd() {
 
     tmp_conf=$(mktemp "${conf_path}.zero.XXXXXX") || return 1
     chmod --reference="$conf_path" "$tmp_conf" 2>/dev/null || chmod 644 "$tmp_conf"
-    LC_ALL=C awk -v created="$DNS_PREP_CREATED" '
+    if ! LC_ALL=C awk -v created="$DNS_PREP_CREATED" '
         BEGIN { if (created) print "# Created by Zero.sh" }
         function emit_block() {
             if (emitted) return
@@ -4821,7 +4867,10 @@ dns_sync_dhcpcd() {
         }
         { print }
         END { if (!emitted) emit_block() }
-    ' "$DNS_PREP_SRC" > "$tmp_conf" && mv -f "$tmp_conf" "$conf_path" || { rm -f "$tmp_conf"; return 1; }
+    ' "$DNS_PREP_SRC" > "$tmp_conf" || ! mv -f "$tmp_conf" "$conf_path"; then
+        rm -f "$tmp_conf"
+        return 1
+    fi
 }
 
 dns_unsync_dhclient() {
@@ -4862,7 +4911,7 @@ dns_sync_oci() {
     dns_prepare_managed_conf "$DNS_OCI_CONF" "$backup" || return 1
     tmp=$(mktemp "${DNS_OCI_CONF}.zero.XXXXXX") || return 1
     chmod 644 "$tmp"
-    LC_ALL=C awk -v created="$DNS_PREP_CREATED" '
+    if ! LC_ALL=C awk -v created="$DNS_PREP_CREATED" '
         BEGIN { if (created) print "# Created by Zero.sh" }
         /^[[:space:]]*# Created by Zero\.sh[[:space:]]*$/ { next }
         /^[[:space:]]*PRESERVE_HOSTINFO[[:space:]]*=/ {
@@ -4873,7 +4922,10 @@ dns_sync_oci() {
         }
         { print }
         END { if (!done_p) print "PRESERVE_HOSTINFO=2" }
-    ' "$DNS_PREP_SRC" > "$tmp" && mv -f "$tmp" "$DNS_OCI_CONF" || { rm -f "$tmp"; return 1; }
+    ' "$DNS_PREP_SRC" > "$tmp" || ! mv -f "$tmp" "$DNS_OCI_CONF"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 dns_unsync_oci() {
@@ -5124,12 +5176,11 @@ dns_apply_resolved() {
 
     temp_dropin=$(mktemp "$DNS_RESOLVED_DROPIN_DIR/.zz-zero-dns.XXXXXX") || return 1
     chmod 644 "$temp_dropin"
-    {
-        printf '# Managed by Zero.sh\n[Resolve]\nDNS=%s\nFallbackDNS=%s\nDomains=~.\nDNSSEC=no\n' "$primary_dns" "$fallback_dns"
-    } > "$temp_dropin" && mv -f "$temp_dropin" "$DNS_RESOLVED_DROPIN_FILE" || {
+    if ! printf '# Managed by Zero.sh\n[Resolve]\nDNS=%s\nFallbackDNS=%s\nDomains=~.\nDNSSEC=no\n' "$primary_dns" "$fallback_dns" > "$temp_dropin" ||
+       ! mv -f "$temp_dropin" "$DNS_RESOLVED_DROPIN_FILE"; then
         rm -f "$temp_dropin"
         return 1
-    }
+    fi
 
     dns_sync_oci || return 1
     dns_sync_networkd || return 1
@@ -5354,7 +5405,7 @@ dns_zero_persistence_summary() {
         [[ -f "$dhcpcd_backup" ]] && has_backup=1
     fi
     if [[ "$DNS_NETWORKD_DIR" != "/etc/systemd/network" || "$DNS_RESOLV_CONF" == "/etc/resolv.conf" ]] &&
-       compgen -G "$DNS_NETWORKD_DIR/*.network.d/zz-zero-dns.conf" >/dev/null 2>&1; then
+       zero_any_path_exists "$DNS_NETWORKD_DIR"/*.network.d/zz-zero-dns.conf; then
         components+=("networkd")
     fi
     if [[ "$DNS_NM_DROPIN" != "/etc/NetworkManager/conf.d/90-zero-dns.conf" || "$DNS_RESOLV_CONF" == "/etc/resolv.conf" ]] &&
@@ -5631,7 +5682,7 @@ ssh_config_menu() {
 change_ssh_port() {
     while true; do
         clear
-        local current_port old_port new_port
+        local current_port old_port new_port check_rc=0
         current_port=$(ssh_get_current_port)
         old_port="$current_port"
         echo -e "${YELLOW}当前SSH端口: ${GREEN}${current_port:-22}${PLAIN}\n"
@@ -5643,16 +5694,27 @@ change_ssh_port() {
                 press_any_key_to_continue
                 return
             fi
-            if zero_port_is_listening "$new_port" tcp; then
+            zero_port_is_listening "$new_port" tcp || check_rc=$?
+            if (( check_rc == 0 )); then
                 echo -e "${RED}TCP ${new_port} 已被占用，请选择其他端口${PLAIN}"
                 press_any_key_to_continue
                 continue
+            elif (( check_rc != 1 )); then
+                echo -e "${RED}端口检测失败，未修改 SSH${PLAIN}"
+                press_any_key_to_continue
+                return 1
             fi
 
-            if ! firewall_can_change_ssh_port "$new_port"; then
+            check_rc=0
+            firewall_can_change_ssh_port "$new_port" || check_rc=$?
+            if (( check_rc == 1 )); then
                 echo -e "${RED}当前防火墙未放行 TCP ${new_port},请先到 FireWall -> 放行端口 中放行后再修改 SSH 端口${PLAIN}"
                 press_any_key_to_continue
                 continue
+            elif (( check_rc != 0 )); then
+                echo -e "${RED}防火墙读取失败，未修改 SSH${PLAIN}"
+                press_any_key_to_continue
+                return 1
             fi
 
             if ! update_sshd_option "Port" "$new_port"; then
@@ -6066,6 +6128,7 @@ set_swap() {
 ACME_HOME="$ROOT_HOME/.acme.sh"
 ACME_BIN="$ACME_HOME/acme.sh"
 ACME_CERT_PATH="/etc/cert"
+WAAPP_ACME_HELPER="/usr/local/sbin/zero-wa-app-cert-reload"
 ACME_PORT80_OPEN_HOOK="/usr/local/bin/zero-acme-port80-open"
 ACME_PORT80_CLOSE_HOOK="/usr/local/bin/zero-acme-port80-close"
 ACME_CF_API="https://api.cloudflare.com/client/v4"
@@ -6639,9 +6702,8 @@ acme_check_cert_result() {
     return 1
 }
 
-acme_install_issued_cert() {
-    local issue_domain="$1" save_name="${2:-$1}"
-    local key_file="$ACME_CERT_PATH/$save_name.key" crt_file="$ACME_CERT_PATH/$save_name.crt"
+acme_zero_reload_cmd() {
+    local crt_file="$1" key_file="$2"
     local mihomo_cfg="${MIHOMO_CONFIG_PATH:-/etc/mihomo/config.yaml}"
     local singbox_cfg="${SINGBOX_CONFIG_PATH:-/etc/sing-box/config.json}"
     local volto_mgr="${VOLTO_MANAGER_PATH:-/usr/local/sbin/volto-manager}"
@@ -6650,12 +6712,25 @@ acme_install_issued_cert() {
     local esc_mihomo_cfg="${mihomo_cfg//$q/$sq}" esc_singbox_cfg="${singbox_cfg//$q/$sq}"
     local esc_volto_mgr="${volto_mgr//$q/$sq}"
     local reload_cmd
+    local esc_waapp="${WAAPP_ACME_HELPER//$q/$sq}"
+
+    reload_cmd="PATH=\"\${PATH:+\$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"; export PATH; chmod 600 '${esc_key}' && chmod 644 '${esc_crt}'; if command -v systemctl >/dev/null 2>&1; then if systemctl is-active --quiet mihomo 2>/dev/null && grep -Fq -e '${esc_key}' -e '${esc_crt}' '${esc_mihomo_cfg}' 2>/dev/null; then systemctl restart mihomo >/dev/null 2>&1 || true; fi; if systemctl is-active --quiet sing-box-zero.service 2>/dev/null && grep -Fq -e '${esc_key}' -e '${esc_crt}' '${esc_singbox_cfg}' 2>/dev/null; then systemctl reload-or-restart sing-box-zero.service >/dev/null 2>&1 || true; fi; fi; if [ -x '${esc_volto_mgr}' ]; then '${esc_volto_mgr}' --renew-cert >/dev/null 2>&1 || true; fi"
+    if [[ "${3:-}" != legacy ]]; then
+        # 旧证书仅重新登记回调时，不重启共享同一张证书的其他服务。
+        reload_cmd="if [ \"\${ZERO_ACME_REGISTER_ONLY:-0}\" != 1 ]; then ${reload_cmd}; if [ -x '${esc_waapp}' ]; then '${esc_waapp}' '${esc_crt}' '${esc_key}'; fi; fi"
+    fi
+    printf '%s\n' "$reload_cmd"
+}
+
+acme_install_issued_cert() {
+    local issue_domain="$1" save_name="${2:-$1}"
+    local key_file="$ACME_CERT_PATH/$save_name.key" crt_file="$ACME_CERT_PATH/$save_name.crt"
+    local reload_cmd
 
     acme_ensure_cert_path || return 1
     [[ -f "$key_file" ]] || : > "$key_file" || return 1
     chmod 600 "$key_file" || return 1
-
-    reload_cmd="PATH=\"\${PATH:+\$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"; export PATH; chmod 600 '${esc_key}' && chmod 644 '${esc_crt}'; if command -v systemctl >/dev/null 2>&1; then if systemctl is-active --quiet mihomo 2>/dev/null && grep -Fq -e '${esc_key}' -e '${esc_crt}' '${esc_mihomo_cfg}' 2>/dev/null; then systemctl restart mihomo >/dev/null 2>&1 || true; fi; if systemctl is-active --quiet sing-box-zero.service 2>/dev/null && grep -Fq -e '${esc_key}' -e '${esc_crt}' '${esc_singbox_cfg}' 2>/dev/null; then systemctl reload-or-restart sing-box-zero.service >/dev/null 2>&1 || true; fi; fi; if [ -x '${esc_volto_mgr}' ]; then '${esc_volto_mgr}' --renew-cert >/dev/null 2>&1 || true; fi"
+    reload_cmd=$(acme_zero_reload_cmd "$crt_file" "$key_file") || return 1
 
     acme_exec --install-cert -d "$issue_domain" --key-file "$key_file" --fullchain-file "$crt_file" --reloadcmd "$reload_cmd" --ecc || return 1
     chmod 600 "$key_file" && chmod 644 "$crt_file" || return 1
@@ -6723,7 +6798,7 @@ acme_check_port_80() {
         lsof -iTCP:80 -sTCP:LISTEN 2>/dev/null
     fi
 
-    read -rp "${BLUE}如需结束占用进程请输入 Y，其他键返回菜单 [Y/N]: ${PLAIN}" yn
+    read -rp "${RED}强制结束占用 80 端口的进程? [y/N]: ${PLAIN}" yn
     if [[ "$yn" =~ ^[Yy]$ && -n "$listen_pids" ]]; then
         printf '%s\n' "$listen_pids" | xargs -r kill -9
         sleep 1
@@ -6976,6 +7051,16 @@ acme_menu() {
 ZERO_SELECTED_CERT=""
 ZERO_SELECTED_KEY=""
 
+zero_menu_items() {
+    local back="$1" item i=1
+    shift
+    for item in "$@"; do
+        printf '%s  %d.%s%s\n' "$GREEN" "$i" "$PLAIN" "$item"
+        ((i+=1))
+    done
+    printf '%s  0.%s%s\n' "$GREEN" "$PLAIN" "$back"
+}
+
 zero_select_tls_cert() {
     local title="${1:-证书配置}" cert_dir="${2:-${ACME_CERT_PATH:-/etc/cert}}"
     local custom_idx opt i cert_path key_path
@@ -6985,20 +7070,36 @@ zero_select_tls_cert() {
         clear
         echo -e "${BLUE}${title}${PLAIN}"
         cert_files=()
-        if compgen -G "${cert_dir}/*.crt" >/dev/null 2>&1; then
-            mapfile -t cert_files < <(find "$cert_dir" -maxdepth 1 -type f -name '*.crt' | sort)
+        custom_idx=""
+        if [[ "${3:-}" == dir-only ]]; then
+            for cert_path in "$cert_dir"/*.crt; do
+                key_path="${cert_path%.crt}.key"
+                [[ -f "$cert_path" && -r "$cert_path" && -s "$cert_path" &&
+                   -f "$key_path" && -r "$key_path" && -s "$key_path" ]] || continue
+                cert_files+=("$cert_path")
+            done
+            if (( ${#cert_files[@]} == 0 )); then
+                echo -e "${YELLOW}$cert_dir 无可用证书，请先用主菜单 10 签发${PLAIN}"
+                return 1
+            fi
+            zero_menu_items 返回上级 "${cert_files[@]##*/}"
+            opt=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+        else
+            if zero_any_path_exists "$cert_dir"/*.crt; then
+                mapfile -t cert_files < <(find "$cert_dir" -maxdepth 1 -type f -name '*.crt' | sort)
+            fi
+            for ((i = 0; i < ${#cert_files[@]}; i++)); do
+                printf '%s  %2d.%s %s\n' "$GREEN" "$((i+1))" "$PLAIN" "${cert_files[$i]##*/}"
+            done
+            custom_idx=$((${#cert_files[@]}+1))
+            printf '%s  %2d.%s 自定义路径\n' "$GREEN" "$custom_idx" "$PLAIN"
+            printf '%s   0.%s 返回上级\n' "$YELLOW" "$PLAIN"
+            opt=$(read_menu_choice "选择 [0-$custom_idx]: ") || return 1
         fi
-        for ((i = 0; i < ${#cert_files[@]}; i++)); do
-            echo -e "${GREEN}$((i + 1)).${PLAIN}$(basename "${cert_files[$i]}")"
-        done
-        custom_idx=$(( ${#cert_files[@]} + 1 ))
-        echo -e "${GREEN}${custom_idx}.${PLAIN}自定义路径"
-        echo -e "${YELLOW}0.${PLAIN}返回取消"
 
-        opt=$(read_menu_choice "输入选项 [0-${custom_idx}]: ") || return 1
         if [[ "$opt" == "0" ]]; then
             return 2
-        elif [[ "$opt" == "$custom_idx" ]]; then
+        elif [[ -n "$custom_idx" && "$opt" == "$custom_idx" ]]; then
             read -r -p "${BLUE}证书路径(留空返回): ${PLAIN}" cert_path || return 1
             cert_path=$(trim_input "$cert_path")
             [[ -z "$cert_path" ]] && continue
@@ -7872,7 +7973,13 @@ mihomo_toggle_or_modify_listener() {
             case "$opt" in
                 1) mihomo_modify_listener_port "$name" ;;
                 2) mihomo_modify_listener_pass "$name" ;;
-                3) [[ "$name" == "snellv5-in" ]] && mihomo_toggle_snell_obfs || mihomo_modify_listener_cert "$name" ;;
+                3)
+                    if [[ "$name" == "snellv5-in" ]]; then
+                        mihomo_toggle_snell_obfs
+                    else
+                        mihomo_modify_listener_cert "$name"
+                    fi
+                    ;;
                 4) mihomo_disable_listener "$name" "$display_name"; break ;;
                 0) break ;;
                 *) echo -e "${RED}无效选项${PLAIN}"; sleep 0.5 ;;
@@ -8244,7 +8351,7 @@ mihomo_update() {
 mihomo_delete() {
     local confirm
     clear
-    read -r -p "${RED}确定删除? [y/N]: ${PLAIN}" confirm
+    read -r -p "${RED}确定删除 Mihomo 程序、配置和服务? [y/N]: ${PLAIN}" confirm
     if [[ "$confirm" == "y" || "$confirm" == "Y" ]]; then
         systemctl stop "$MIHOMO_SERVICE_NAME" 2>/dev/null || true
         systemctl disable "$MIHOMO_SERVICE_NAME" 2>/dev/null || true
@@ -8697,7 +8804,7 @@ warp_register_team_api() {
         WARP_REG_ERR_BRIEF="$(printf '%s' "$response" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-240)"
         return 1
     fi
-    printf '%s' "$response" | grep -q '"account"' || return 2
+    [[ "$response" == *'"account"'* ]] || return 2
     warp_parse_team_response <<< "$response" || return 3
     [[ -n "$warp_v4" && -n "$warp_v6" && -n "$peer_pub" ]] || return 3
 
@@ -8710,7 +8817,7 @@ warp_register_team_api() {
     WARP_REG_EP_V4="$ep_v4"
     WARP_REG_EP_V6="$ep_v6"
     WARP_REG_EP_PORT="$ep_port"
-    WARP_REG_ENDPOINT="${ep_host:-engage.cloudflareclient.com:${ep_port:-2408}}"
+    WARP_REG_ENDPOINT="${WARP_REG_EP_HOST:-engage.cloudflareclient.com:${WARP_REG_EP_PORT:-2408}}"
     return 0
 }
 
@@ -8772,13 +8879,13 @@ SINGBOX_NEW_INBOUND=""
 SINGBOX_NEW_SUMMARY=""
 SINGBOX_CERT_PATH=""
 SINGBOX_KEY_PATH=""
-SINGBOX_WARP_JQ_DEFS='
+SINGBOX_WARP_JQ_DEFS="
     def is_warp_resolve:
-        .action == "resolve" and
-        ((.domain_suffix // []) == ["challenges.cloudflare.com", "googlevideo.com", "youtube.com"]);
+        .action == \"resolve\" and
+        ((.domain_suffix // []) == [\"challenges.cloudflare.com\", \"googlevideo.com\", \"youtube.com\"]);
     def is_warp_rule:
-        (.outbound // "") == $tag or is_warp_resolve;
-'
+        (.outbound // \"\") == \$tag or is_warp_resolve;
+"
 
 singbox_is_managed() {
     [[ -f "$SINGBOX_MANAGED_MARKER" ]]
@@ -9514,12 +9621,15 @@ singbox_install() {
 
     clear
     echo -e "${BLUE}选择要启用的 Sing-box 入站:${PLAIN}"
-    read -r -p "启用 AnyTLS?          [y/N]: " enable_anytls &&
-    read -r -p "启用 Trojan + WS + TLS?[y/N]: " enable_trojan &&
-    read -r -p "启用 Shadowsocks 2022?[y/N]: " enable_ss &&
-    read -r -p "启用 TUIC v5?         [y/N]: " enable_tuic &&
-    read -r -p "启用 Hysteria2?       [y/N]: " enable_hy2 &&
-    read -r -p "启用 Snell v6?        [y/N]: " enable_snell || { singbox_cleanup_stage; return 1; }
+    if ! read -r -p "启用 AnyTLS?          [y/N]: " enable_anytls ||
+       ! read -r -p "启用 Trojan + WS + TLS?[y/N]: " enable_trojan ||
+       ! read -r -p "启用 Shadowsocks 2022?[y/N]: " enable_ss ||
+       ! read -r -p "启用 TUIC v5?         [y/N]: " enable_tuic ||
+       ! read -r -p "启用 Hysteria2?       [y/N]: " enable_hy2 ||
+       ! read -r -p "启用 Snell v6?        [y/N]: " enable_snell; then
+        singbox_cleanup_stage
+        return 1
+    fi
     [[ "$enable_anytls" =~ ^[Yy]$ ]] && enabled_types+=(anytls)
     [[ "$enable_trojan" =~ ^[Yy]$ ]] && enabled_types+=(trojan)
     [[ "$enable_ss" =~ ^[Yy]$ ]] && enabled_types+=(shadowsocks)
@@ -9678,7 +9788,7 @@ singbox_modify_port() {
 
     singbox_jq_apply "${label} 端口已更新为 ${new_port}" "${label} 新端口启动失败" \
         --arg tag "$tag" --argjson port "$new_port" \
-        '(.inbounds[] | select(.tag == $tag) | .listen_port) = $port'
+        "(.inbounds[] | select(.tag == \$tag) | .listen_port) = \$port"
 }
 
 singbox_modify_auth() {
@@ -9705,7 +9815,7 @@ singbox_modify_auth() {
         done
         singbox_jq_apply "${label} 认证信息已更新" "${label} 新认证信息启动失败" \
             --arg tag "$tag" --arg password "$password" \
-            '(.inbounds[] | select(.tag == $tag) | .password) = $password' || return 1
+            "(.inbounds[] | select(.tag == \$tag) | .password) = \$password" || return 1
         echo -e "${GREEN}密码: ${password}${PLAIN}"
     elif [[ "$type" == "snell" ]]; then
         while true; do
@@ -9715,7 +9825,7 @@ singbox_modify_auth() {
         done
         singbox_jq_apply "${label} 认证信息已更新" "${label} 新认证信息启动失败" \
             --arg tag "$tag" --arg psk "$psk" \
-            '(.inbounds[] | select(.tag == $tag) | .psk) = $psk' || return 1
+            "(.inbounds[] | select(.tag == \$tag) | .psk) = \$psk" || return 1
         echo -e "${GREEN}PSK: ${psk}${PLAIN}"
     elif [[ "$type" == "tuic" ]]; then
         read -r -p "${BLUE}新 UUID(回车保持,R随机): ${PLAIN}" uuid || return 1
@@ -9732,14 +9842,14 @@ singbox_modify_auth() {
         password=$(singbox_prompt_password "新密码") || return 1
         singbox_jq_apply "${label} 认证信息已更新" "${label} 新认证信息启动失败" \
             --arg tag "$tag" --arg uuid "$uuid" --arg password "$password" \
-            '(.inbounds[] | select(.tag == $tag) | .users[0]) |= (.uuid = $uuid | .password = $password)' || return 1
+            "(.inbounds[] | select(.tag == \$tag) | .users[0]) |= (.uuid = \$uuid | .password = \$password)" || return 1
         echo -e "${GREEN}UUID: ${uuid}${PLAIN}"
         echo -e "${GREEN}密码: ${password}${PLAIN}"
     else
         password=$(singbox_prompt_password "新密码") || return 1
         singbox_jq_apply "${label} 认证信息已更新" "${label} 新认证信息启动失败" \
             --arg tag "$tag" --arg password "$password" \
-            '(.inbounds[] | select(.tag == $tag) | .users[0].password) = $password' || return 1
+            "(.inbounds[] | select(.tag == \$tag) | .users[0].password) = \$password" || return 1
         echo -e "${GREEN}密码: ${password}${PLAIN}"
     fi
 }
@@ -9756,7 +9866,7 @@ singbox_modify_cert() {
     }
     singbox_jq_apply "${label} 证书已更新" "${label} 新证书启动失败" \
         --arg tag "$tag" --arg cert "$SINGBOX_CERT_PATH" --arg key "$SINGBOX_KEY_PATH" \
-        '(.inbounds[] | select(.tag == $tag) | .tls) |= (.enabled = true | .certificate_path = $cert | .key_path = $key)'
+        "(.inbounds[] | select(.tag == \$tag) | .tls) |= (.enabled = true | .certificate_path = \$cert | .key_path = \$key)"
 }
 
 singbox_modify_trojan_ws_path() {
@@ -9767,7 +9877,7 @@ singbox_modify_trojan_ws_path() {
 
     singbox_jq_apply "Trojan WebSocket 路径已更新为 ${new_path}" "Trojan WebSocket 路径更新后启动失败" \
         --arg tag "$tag" --arg path "$new_path" \
-        '(.inbounds[] | select(.tag == $tag) | .transport) = {type:"ws",path:$path}'
+        "(.inbounds[] | select(.tag == \$tag) | .transport) = {type:\"ws\",path:\$path}"
 }
 
 singbox_modify_snell_mode() {
@@ -9790,7 +9900,7 @@ singbox_modify_snell_mode() {
 
     singbox_jq_apply "Snell 已切换为 ${description}" "Snell 模式切换后启动失败" \
         --arg tag "$tag" --arg mode "$mode" \
-        '(.inbounds[] | select(.tag == $tag) | .mode) = $mode'
+        "(.inbounds[] | select(.tag == \$tag) | .mode) = \$mode"
 }
 
 singbox_modify_shadowtls() {
@@ -9822,7 +9932,7 @@ singbox_modify_shadowtls() {
     singbox_jq_apply "ShadowTLS v3 配置已更新" "ShadowTLS v3 新配置启动失败" \
         --arg tag "$tag" --arg password "$password" \
         --arg server "$handshake_server" --argjson port "$handshake_port" \
-        '(.inbounds[] | select(.tag == $tag)) |= (.users[0].password = $password | .handshake.server = $server | .handshake.server_port = $port)' || return 1
+        "(.inbounds[] | select(.tag == \$tag)) |= (.users[0].password = \$password | .handshake.server = \$server | .handshake.server_port = \$port)" || return 1
     echo -e "${GREEN}ShadowTLS 密码: ${password}${PLAIN}"
     echo -e "${GREEN}客户端 SNI: ${handshake_server}${PLAIN}"
 }
@@ -9846,10 +9956,10 @@ singbox_remove_inbound() {
     if (( use_shadowtls == 1 )); then
         singbox_jq_apply "${label} 已禁用" "删除 ${label} 后服务启动失败" \
             --arg ss_tag "$tag" --arg stls_tag "$SINGBOX_SHADOWTLS_TAG" \
-            '.inbounds |= map(select(.tag != $ss_tag and .tag != $stls_tag))'
+            ".inbounds |= map(select(.tag != \$ss_tag and .tag != \$stls_tag))"
     else
         singbox_jq_apply "${label} 已禁用" "删除 ${label} 后服务启动失败" \
-            --arg tag "$tag" '.inbounds |= map(select(.tag != $tag))'
+            --arg tag "$tag" ".inbounds |= map(select(.tag != \$tag))"
     fi
 }
 
@@ -10531,7 +10641,7 @@ wireproxy_prompt_socks_settings() {
     read -rp "SOCKS 用户名(留空为无认证，当前:${WIREPROXY_SOCKS_USER:-无}): " input || return 1
     if [[ -n "$input" ]]; then
         WIREPROXY_SOCKS_USER="$input"
-        read -rsp "SOCKS 密码(留空保持当前，输入 - 清空): " input || return 1
+        read -rsp "SOCKS 密码${current_pass:+(留空保持当前)}: " input || return 1
         echo ""
         if [[ "$input" == "-" ]]; then
             WIREPROXY_SOCKS_PASS=""
@@ -10670,7 +10780,11 @@ wireproxy_try_restart_service() {
 }
 
 wireproxy_restart_service() {
-    wireproxy_try_restart_service && warp_ok "${WIREPROXY_SERVICE_NAME} 已启动" || warp_err "${WIREPROXY_SERVICE_NAME} 启动失败"
+    if wireproxy_try_restart_service; then
+        warp_ok "${WIREPROXY_SERVICE_NAME} 已启动"
+    else
+        warp_err "${WIREPROXY_SERVICE_NAME} 启动失败"
+    fi
 }
 
 wireproxy_restart_service_with_backup() {
@@ -11058,8 +11172,8 @@ warpstack_show_network_status() {
         net_mode="v6_only"
     elif $has_v4; then
         net_mode="v4_only"
-    elif ip -4 -o addr show scope global 2>/dev/null | grep -Evq 'inet[[:space:]]+(0\.|127\.|169\.254\.)' ||
-         ip -6 -o addr show scope global 2>/dev/null | grep -q inet6; then
+    elif dns_has_global_ipv4_addr ||
+         ip -6 -o addr show scope global 2>/dev/null | awk '/inet6/ {found=1} END {exit !found}'; then
         net_mode="uncertain"
     fi
     case "$net_mode" in
@@ -11093,7 +11207,9 @@ warpstack_install_wireguard_tools() {
     if ! command -v wg &>/dev/null || ! command -v wg-quick &>/dev/null; then
         warp_info "安装 wireguard-tools ..."
         warpstack_install_pkg --no-install-recommends wireguard-tools || warp_err "wireguard-tools 安装失败"
-        command -v wg &>/dev/null && command -v wg-quick &>/dev/null || warp_err "wireguard-tools 安装后仍未检测到 wg/wg-quick 命令"
+        if ! command -v wg &>/dev/null || ! command -v wg-quick &>/dev/null; then
+            warp_err "wireguard-tools 安装后仍未检测到 wg/wg-quick 命令"
+        fi
     fi
     if ! warpstack_has_wg_firewall_backend; then
         warp_info "安装 iptables（wg-quick 默认路由规则依赖）..."
@@ -11292,7 +11408,11 @@ warpstack_conf_value() {
 warpstack_ip_matches_family() {
     local family="$1" ip="$2"
     [[ -n "$ip" ]] || return 1
-    [[ "$family" == "-4" ]] && dns_is_valid_ipv4 "$ip" || dns_is_valid_ipv6 "$ip"
+    case "$family" in
+        -4) dns_is_valid_ipv4 "$ip" ;;
+        -6) dns_is_valid_ipv6 "$ip" ;;
+        *) return 1 ;;
+    esac
 }
 
 warpstack_public_ip() {
@@ -11614,7 +11734,11 @@ warpstack_uninstall() {
         warp_ok "隧道已关闭"
     fi
     if command -v systemctl &>/dev/null; then
-        systemctl disable wg-quick@wg0 &>/dev/null 2>&1 && warp_ok "已取消自启" || warp_warn "取消自启失败"
+        if systemctl disable wg-quick@wg0 &>/dev/null; then
+            warp_ok "已取消自启"
+        else
+            warp_warn "取消自启失败"
+        fi
     else
         warp_warn "未检测到 systemctl，跳过取消自启"
     fi
@@ -11651,6 +11775,1076 @@ warpstack_menu() {
     done
 }
 
+# ============================ WA-App ============================
+
+WAAPP_DIR="/opt/wa-app"
+WAAPP_BACKUPS="/var/backups/zero-wa-app"
+WAAPP_PROJECT="zero-wa-app"
+WAAPP_REGISTRY="ghcr.io/pood1e/wa-app"
+
+waapp_managed() {
+    local file
+    [[ -d "$WAAPP_DIR" && -d "$WAAPP_DIR/caddy" && ! -L "$WAAPP_DIR/data" ]] || return 1
+    for file in "$WAAPP_DIR" "$WAAPP_DIR/caddy" "$WAAPP_DIR/compose.yaml" "$WAAPP_DIR/.env" "$WAAPP_DIR/caddy/Caddyfile"; do
+        [[ -O "$file" && ! -L "$file" ]] || return 1
+    done
+    [[ -f "$WAAPP_DIR/compose.yaml" && -f "$WAAPP_DIR/.env" && -f "$WAAPP_DIR/caddy/Caddyfile" ]] &&
+        grep -Fxq '# Managed by Zero.sh WA-App' "$WAAPP_DIR/compose.yaml"
+}
+
+waapp_setting() {
+    # 只读取指定的值，不将 .env 当作 shell 脚本执行。
+    awk -v key="$1" 'index($0, key "=") == 1 { print substr($0, length(key)+2); exit }' "$WAAPP_DIR/.env"
+}
+
+waapp_https_port() {
+    local port
+    port=$(waapp_setting WA_HTTPS_PORT) || return 1
+    # 1.4 及更早版本没有记录宿主机端口。
+    port="${port:-443}"
+    zero_is_valid_port "$port" || { echo 'WA_HTTPS_PORT 无效，请检查 .env。' >&2; return 1; }
+    printf '%s' "$port"
+}
+
+waapp_url() {
+    local domain="$1" port="$2"
+    if [[ "$port" == 443 ]]; then printf 'https://%s' "$domain"
+    else printf 'https://%s:%s' "$domain" "$port"
+    fi
+}
+
+waapp_tcp_port_busy() {
+    local port="$1"
+    zero_port_is_listening "$port" tcp && return 0
+    # Docker 只用 NAT 转发时，ss 可能没有对应的监听进程。
+    command -v docker >/dev/null 2>&1 || return 1
+    if systemctl is-active --quiet docker.socket 2>/dev/null &&
+        ! systemctl is-active --quiet docker.service 2>/dev/null; then return 1; fi
+    # 只匹配箭头左边的宿主机 TCP 端口，忽略未发布的容器端口和 UDP。
+    docker --context default ps --format '{{.Ports}}' 2>/dev/null |
+        awk -F ',[[:space:]]*' -v port="$port" '
+            { for (i=1; i<=NF; i++) {
+                if ($i !~ /->[0-9]+(-[0-9]+)?\/tcp$/) continue
+                host=$i
+                sub(/->.*/, "", host)
+                sub(/^.*:/, "", host)
+                n=split(host, bounds, "-")
+                if (port+0 >= bounds[1]+0 && port+0 <= bounds[n]+0) found=1
+            } }
+            END { exit !found }'
+}
+
+waapp_prompt_https_port() {
+    local old="${1:-}" port default="${1:-443}"
+    while true; do
+        read -r -p "${BLUE}HTTPS 端口 [${default}] (0 取消): ${PLAIN}" port || return 1
+        port=$(trim_input "$port")
+        port="${port:-$default}"
+        [[ "$port" != 0 ]] || return 1
+        if ! zero_is_valid_port "$port"; then
+            echo -e "${RED}端口范围 1–65535${PLAIN}" >&2
+        elif [[ "$port" != "$old" ]] && waapp_tcp_port_busy "$port"; then
+            echo -e "${YELLOW}TCP $port 已被占用，请重选${PLAIN}" >&2
+        else
+            printf '%s' "$port"
+            return 0
+        fi
+    done
+}
+
+waapp_compose() {
+    docker --context default compose -p "$WAAPP_PROJECT" \
+        --env-file "${WAAPP_ENV_FILE:-$WAAPP_DIR/.env}" -f "$WAAPP_DIR/compose.yaml" "$@"
+}
+
+# 与 ACME 钩子共用，等用户确认后再锁定服务。
+waapp_lock_service() {
+    exec 9>/run/zero-wa-app.lock || return 1
+    flock -w 10 9 || { echo -e "${YELLOW}服务忙，请稍后重试${PLAIN}"; return 1; }
+}
+
+waapp_prompt_domain() {
+    local domain label
+    local -a labels
+    read -r -p "${BLUE}后台域名 (回车取消): ${PLAIN}" domain || return 1
+    domain=$(trim_input "$domain")
+    [[ -n "$domain" ]] || return 1
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    if ! acme_validate_domain "$domain" || (( ${#domain} > 253 )); then
+        echo -e "${RED}请只填域名，不含端口或路径${PLAIN}" >&2
+        return 1
+    fi
+    IFS=. read -r -a labels <<< "$domain"
+    for label in "${labels[@]}"; do
+        if (( ${#label} > 63 )); then
+            echo -e "${RED}域名每段最多 63 个字符${PLAIN}" >&2
+            return 1
+        fi
+    done
+    case "$domain" in
+        example.com|*.example.com|example.org|*.example.org|example.net|*.example.net|*.local|*.localhost|*.invalid|*.test|*.example)
+            echo -e "${RED}请使用真实公网域名${PLAIN}" >&2
+            return 1 ;;
+    esac
+    if ! getent ahosts "$domain" >/dev/null 2>&1; then
+        echo -e "${YELLOW}域名尚未解析，请检查 DNS${PLAIN}" >&2
+    fi
+    printf '%s\n' "$domain"
+}
+
+waapp_check_cert() {
+    local domain="$1" crt="$2" key="$3" cert_pub key_pub path
+    for path in "$crt" "$key"; do
+        if [[ "$path" != /* || "$path" == *[[:cntrl:]]* || "$path" == *'$'* ||
+              "$path" == *'#'* || ! -s "$path" || ! -f "$path" || ! -r "$path" ]]; then
+            echo -e "${RED}证书或私钥不可读${PLAIN}"
+            return 1
+        fi
+    done
+    if ! openssl verify -partial_chain -trusted "$crt" -purpose sslserver -verify_hostname "$domain" "$crt" >/dev/null; then
+        echo -e "${RED}请检查证书域名、有效期和证书链${PLAIN}"
+        return 1
+    fi
+    if ! cert_pub=$(openssl x509 -in "$crt" -pubkey -noout 2>/dev/null) ||
+       ! key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) ||
+       [[ -z "$cert_pub" || "$cert_pub" != "$key_pub" ]]; then
+        echo -e "${RED}私钥不匹配或已加密${PLAIN}"
+        return 1
+    fi
+    return 0
+}
+
+waapp_shared_cert() {
+    local cert key
+    cert=$(waapp_setting WA_TLS_CERT) && key=$(waapp_setting WA_TLS_KEY) || return 1
+    [[ "${cert%/*}" == "$ACME_CERT_PATH" && "$cert" == *.crt && "$key" == "${cert%.crt}.key" ]]
+}
+
+waapp_select_tls() {
+    local domain="$1"
+    zero_select_tls_cert "✦ WA-App 选择证书 ✦  $domain" "$ACME_CERT_PATH" dir-only || return 1
+    if ! command -v openssl >/dev/null 2>&1; then
+        pkg_install --no-remove openssl || return 1
+    fi
+    waapp_check_cert "$domain" "$ZERO_SELECTED_CERT" "$ZERO_SELECTED_KEY" || return 1
+    WAAPP_CERT="$ZERO_SELECTED_CERT"
+    WAAPP_KEY="$ZERO_SELECTED_KEY"
+    printf '%s证书  %s%s\n' "$BLUE" "$PLAIN" "${WAAPP_CERT##*/}"
+}
+
+waapp_check_ports() {
+    local port="${1:-443}"
+    if waapp_tcp_port_busy "$port"; then
+        echo -e "${RED}TCP $port 已被占用，安装取消${PLAIN}"
+        return 1
+    fi
+    return 0
+}
+
+waapp_install_docker() (
+    local distro codename arch sources key tmp
+    umask 022
+    zero_load_os_release
+    distro="${ID:-}"
+    codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+    [[ "$distro" == ubuntu || "$distro" == debian ]] && [[ "$codename" =~ ^[a-z0-9-]+$ ]] || return 1
+    arch=$(dpkg --print-architecture) || return 1
+    sources=/etc/apt/sources.list.d/docker.sources
+    key=/etc/apt/keyrings/docker.asc
+    if ! grep -qsF "download.docker.com/linux/$distro" /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; then
+        if [[ -e "$sources" || -L "$sources" || -e "$key" || -L "$key" ]]; then
+            echo -e "${RED}Docker 源或密钥已存在，未覆盖${PLAIN}"
+            return 1
+        fi
+        tmp=$(mktemp -d) || return 1
+        trap 'rm -f -- "$tmp/key" "$tmp/sources"; rmdir -- "$tmp"' EXIT
+        curl -q -fsS --retry 2 --connect-timeout 10 --max-time 45 \
+            "https://download.docker.com/linux/$distro/dists/$codename/Release" -o /dev/null || return 1
+        curl -q -fsS --retry 2 --connect-timeout 10 --max-time 45 \
+            "https://download.docker.com/linux/$distro/gpg" -o "$tmp/key" || return 1
+        grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$tmp/key" || return 1
+        cat > "$tmp/sources" <<EOF || return 1
+Types: deb
+URIs: https://download.docker.com/linux/$distro
+Suites: $codename
+Components: stable
+Architectures: $arch
+Signed-By: $key
+EOF
+        install -d -m 0755 /etc/apt/keyrings &&
+            install -m 0644 "$tmp/key" "$key" &&
+            install -m 0644 "$tmp/sources" "$sources" || return 1
+    fi
+    pkg_install --no-remove --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin &&
+        systemctl enable --now docker
+)
+
+waapp_dependencies() {
+    local package
+    zero_ensure_systemd_and_pkgs WA-App curl:curl openssl:openssl ca-certificates:update-ca-certificates \
+        iproute2:ss sqlite3:sqlite3 || return 1
+    waapp_check_ports "${1:-443}" || return 1
+    if ! command -v docker >/dev/null 2>&1; then
+        echo -e "${YELLOW}正在安装 Docker 和 Compose...${PLAIN}"
+        waapp_install_docker || {
+            echo -e "${RED}Docker 安装失败，请检查软件源和网络${PLAIN}"
+            return 1
+        }
+    elif ! docker --context default compose version >/dev/null 2>&1; then
+        for package in docker-compose-plugin docker-compose-v2 docker-compose; do
+            if grep -Eq '^Version: ([0-9]+:)?[2-9][0-9]*\.' <<< "$(apt-cache show "$package" 2>/dev/null)"; then
+                pkg_install --no-remove --no-install-recommends "$package" || return 1
+                break
+            fi
+        done
+    fi
+    if ! grep -q -- '--wait-timeout' <<< "$(docker --context default compose up --help 2>/dev/null)"; then
+        echo -e "${RED}请升级 Docker Compose 插件${PLAIN}"
+        return 1
+    fi
+    docker --context default info >/dev/null 2>&1 || {
+        systemctl start docker && docker --context default info >/dev/null 2>&1
+    } || { echo -e "${RED}本机 Docker 启动失败${PLAIN}"; return 1; }
+    # 启动 Docker 后，其他容器可能已自动恢复端口映射。
+    waapp_check_ports "${1:-443}"
+}
+
+waapp_write_config() {
+    local dir="$1" domain="$2" port="${3:-443}" token password
+    zero_is_valid_port "$port" && [[ -n "${WAAPP_CERT:-}" && -n "${WAAPP_KEY:-}" ]] || return 1
+    token=$(openssl rand -hex 32) && password=$(openssl rand -hex 16) || return 1
+    [[ ${#token} == 64 && ${#password} == 32 ]] || return 1
+    install -d -m 0700 "$dir/caddy" || return 1
+    install -d -m 0700 -o 10001 -g 10001 "$dir/data" || return 1
+    # 两个应用镜像对应 pood1e/wa-app 的 b0516f9，Caddy 为 2.11.9-alpine。
+    cat > "$dir/.env" <<EOF || return 1
+WA_DOMAIN=$domain
+WA_HTTPS_PORT=$port
+WA_SERVICE_TOKEN=$token
+WA_APP_AUTH_PASSWORD=$password
+WA_APP_DIGEST=sha256:cfe813a15402636a170003d3dbb62acdc40744c319e7ad73b841675f4a4dbdb1
+WA_ADD_DIGEST=sha256:0947e8197e6551074150ecf0e100d8b74d4571c4b01081134be7d52cd6cb7d54
+WA_CADDY_DIGEST=sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+EOF
+    chmod 0600 "$dir/.env" || return 1
+    printf 'WA_TLS_CERT=%s\nWA_TLS_KEY=%s\n' "$WAAPP_CERT" "$WAAPP_KEY" >> "$dir/.env" || return 1
+    waapp_write_stack "$dir" "$port"
+}
+
+waapp_write_stack() {
+    local dir="$1" port="$2"
+    zero_is_valid_port "$port" || return 1
+    cat > "$dir/compose.yaml" <<'EOF' || return 1
+# Managed by Zero.sh WA-App
+x-log: &local-log
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  wa-app:
+    image: ghcr.io/pood1e/wa-app/wa-app-service@${WA_APP_DIGEST:?missing app digest}
+    restart: unless-stopped
+    logging: *local-log
+    environment:
+      WA_SERVICE_TOKEN: ${WA_SERVICE_TOKEN:?missing service token}
+      WA_APP_AUTH_PASSWORD: ${WA_APP_AUTH_PASSWORD:?missing dashboard password}
+      WA_APP_STORE: sqlite
+      WA_APP_SQLITE_FILE: /var/lib/wa-app/wa-app.sqlite3
+      WA_ACCOUNT_ADD_TARGET: wa-account-add:50092
+      WA_COMMON_PROXY: ${WA_COMMON_PROXY:-}
+    volumes:
+      - type: bind
+        source: ./data
+        target: /var/lib/wa-app
+        bind:
+          create_host_path: false
+    networks: [web, accounts]
+
+  wa-account-add:
+    image: ghcr.io/pood1e/wa-app/wa-account-add-service@${WA_ADD_DIGEST:?missing add digest}
+    restart: unless-stopped
+    logging: *local-log
+    environment:
+      WA_SERVICE_TOKEN: ${WA_SERVICE_TOKEN:?missing service token}
+      WA_ACCOUNT_RUNTIME_TARGET: wa-app:50091
+      WA_COMMON_PROXY: ${WA_COMMON_PROXY:-}
+      WA_ACCOUNT_ADD_ANDROID_SIGNER_TARGET: ${WA_ACCOUNT_ADD_ANDROID_SIGNER_TARGET:-}
+      WA_ACCOUNT_ADD_IOS_SIGNER_TARGET: ${WA_ACCOUNT_ADD_IOS_SIGNER_TARGET:-}
+    networks: [accounts]
+
+  caddy:
+    image: caddy@${WA_CADDY_DIGEST:?missing caddy digest}
+    restart: unless-stopped
+    logging: *local-log
+    depends_on:
+      wa-app:
+        condition: service_healthy
+    environment:
+      WA_DOMAIN: ${WA_DOMAIN:?missing domain}
+    ports:
+EOF
+    printf '      - "%s:443"\n' "$port" >> "$dir/compose.yaml" || return 1
+    cat >> "$dir/compose.yaml" <<'EOF' || return 1
+    volumes:
+      - type: bind
+        source: ${WA_TLS_CERT:?missing TLS certificate}
+        target: /etc/wa-tls/fullchain.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${WA_TLS_KEY:?missing TLS key}
+        target: /etc/wa-tls/privkey.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./caddy:/etc/caddy:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [web]
+
+networks:
+  web: {}
+  accounts: {}
+volumes:
+  caddy_data: {}
+  caddy_config: {}
+EOF
+    cat > "$dir/caddy/Caddyfile" <<'EOF' || return 1
+{
+	servers {
+		protocols h1 h2
+	}
+	auto_https off
+}
+
+{$WA_DOMAIN} {
+	tls /etc/wa-tls/fullchain.pem /etc/wa-tls/privkey.pem
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		X-Robots-Tag "noindex, nofollow"
+	}
+	reverse_proxy wa-app:8080
+}
+EOF
+}
+
+# 只比较 PEM 证书块，忽略说明文字和不同的换行符。
+waapp_chain_digest() (
+    set -o pipefail
+    awk '/^-----BEGIN CERTIFICATE-----/ {block=1}
+         block {line=$0; gsub(/[[:space:]]/,"",line); printf "%s",line}
+         /^-----END CERTIFICATE-----/ && block {block=0; count++}
+         END {if (!count || block) exit 1}' | sha256sum | cut -d' ' -f1
+)
+
+waapp_served_digest() {
+    local port
+    port=$(waapp_https_port) || return 1
+    timeout 6 openssl s_client -connect "127.0.0.1:$port" -servername "$1" -showcerts </dev/null 2>/dev/null |
+        waapp_chain_digest
+}
+
+waapp_sync_cert() {
+    local mode="${1:-auto}" domain crt key expected id live mounted file_hashes i
+    crt=$(waapp_setting WA_TLS_CERT) || return 1
+    [[ -n "$crt" ]] || return 0
+    id=$(waapp_compose ps --status running -q caddy) || return 1
+    if [[ -z "$id" ]]; then
+        [[ "$mode" == auto ]] && return 0
+        echo "Caddy 未运行，请先启动服务。"
+        return 1
+    fi
+    domain=$(waapp_setting WA_DOMAIN) && key=$(waapp_setting WA_TLS_KEY) || return 1
+    expected=$(waapp_chain_digest < "$crt") || { echo "无法读取证书链，保留当前配置。"; return 1; }
+    live=$(waapp_served_digest "$domain") || live=""
+    if [[ "$mode" == auto && "$expected" == "$live" ]]; then return 0; fi
+
+    # 先确认证书与私钥匹配，避免错误的密钥中断现有 TLS。
+    file_hashes=$(sha256sum < "$crt" && sha256sum < "$key") || return 1
+    waapp_check_cert "$domain" "$crt" "$key" || return 1
+    mounted=$(docker --context default exec "$id" sh -c \
+        'sha256sum < /etc/wa-tls/fullchain.pem && sha256sum < /etc/wa-tls/privkey.pem') || return 1
+    if [[ "$(awk '{print $1}' <<< "$file_hashes")" == "$(awk '{print $1}' <<< "$mounted")" ]]; then
+        docker --context default exec "$id" caddy reload --force \
+            --config /etc/caddy/Caddyfile --adapter caddyfile || return 1
+    else
+        # 原子替换或软链接切换会让单文件挂载继续指向旧文件。先用新挂载校验，再仅重建 Caddy。
+        waapp_compose run --rm --no-deps -T --pull never caddy caddy validate \
+            --config /etc/caddy/Caddyfile --adapter caddyfile || return 1
+        [[ "$(waapp_compose ps --status running -q caddy)" == "$id" ]] || return 1
+        [[ "$(sha256sum < "$crt" && sha256sum < "$key")" == "$file_hashes" ]] || return 1
+        waapp_compose up -d --wait --wait-timeout 60 --no-deps --no-build --pull never --force-recreate caddy || return 1
+    fi
+    for ((i=0; i<8; i++)); do
+        if live=$(waapp_served_digest "$domain") && [[ "$live" == "$expected" ]]; then
+            echo "证书已重载  $domain"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "证书链不符，请检查 Caddy 日志" >&2
+    return 1
+}
+
+waapp_emit_cert_sync() {
+    # ACME 在证书和私钥写入完成后调用，不依赖 Zero.sh 所在位置。
+    cat <<'EOF'
+#!/bin/bash
+# Managed by Zero.sh WA-App
+set -u
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+RED='' PLAIN=''
+unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES WAAPP_ENV_FILE
+unset WA_DOMAIN WA_SERVICE_TOKEN WA_APP_AUTH_PASSWORD WA_APP_DIGEST WA_ADD_DIGEST WA_CADDY_DIGEST WA_TLS_CERT WA_TLS_KEY
+EOF
+    printf 'WAAPP_DIR=%q\nWAAPP_PROJECT=%q\n' "$WAAPP_DIR" "$WAAPP_PROJECT"
+    declare -f zero_is_valid_port waapp_managed waapp_setting waapp_https_port waapp_compose waapp_check_cert \
+        waapp_chain_digest waapp_served_digest waapp_sync_cert || return 1
+    cat <<'EOF'
+[[ $# == 2 ]] || exit 2
+waapp_managed || exit 0
+matches_wa_cert() {
+    [[ "$1" -ef "$(waapp_setting WA_TLS_CERT)" && "$2" -ef "$(waapp_setting WA_TLS_KEY)" ]]
+}
+matches_wa_cert "$1" "$2" || exit 0
+exec 9>/run/zero-wa-app.lock || exit 1
+flock -w 180 9 || { echo 'WA-App 重载超时' >&2; exit 1; }
+waapp_managed && matches_wa_cert "$1" "$2" || exit 0
+# Docker 仅保留 socket 时，不唤醒已停止的引擎。
+if systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet docker.service; then exit 0; fi
+waapp_sync_cert auto
+EOF
+}
+
+# 只清理 1.2 版生成的文件，不改 ACME 本身的续期任务和其他服务的定时器。
+waapp_legacy_timer_present() {
+    local dir=/etc/systemd/system unit=zero-wa-app-cert
+    [[ -e "$dir/$unit.timer" || -e "$dir/$unit.service" || -e "$WAAPP_DIR/cert-sync.sh" ||
+       -L "$dir/timers.target.wants/$unit.timer" ]]
+}
+
+waapp_remove_legacy_timer() {
+    local dir=/etc/systemd/system unit=zero-wa-app-cert file target
+    local timer="$dir/$unit.timer" service="$dir/$unit.service" helper="$WAAPP_DIR/cert-sync.sh"
+    local link="$dir/timers.target.wants/$unit.timer"
+    waapp_legacy_timer_present || return 0
+    for file in "$timer" "$service" "$helper"; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        if [[ ! -f "$file" || -L "$file" || ! -O "$file" ]] || ! grep -Fxq '# Managed by Zero.sh WA-App' "$file"; then
+            echo "发现非 Zero.sh 管理的 ${file}，保留原文件。" >&2
+            return 1
+        fi
+    done
+    if [[ -L "$link" ]]; then
+        target=$(readlink "$link") || return 1
+        [[ "$target" == "$timer" || "$target" == "../$unit.timer" ]] || {
+            echo "已保留自定义链接 $link" >&2; return 1;
+        }
+    fi
+    if [[ -f "$timer" ]]; then
+        systemctl disable --now "$unit.timer" || return 1
+    elif [[ -L "$link" ]] && systemctl is-active --quiet "$unit.timer"; then
+        systemctl stop "$unit.timer" || return 1
+    fi
+    if [[ -L "$link" ]]; then rm -f -- "$link" || return 1; fi
+    # 钩子安装失败时只停用轮询，保留旧文件供下次进菜单重试。
+    [[ "${1:-}" != stop ]] || return 0
+    rm -f -- "$timer" "$service" "$helper" && systemctl daemon-reload || return 1
+    echo -e "${GREEN}已移除旧版定时器${PLAIN}"
+}
+
+waapp_hook_file() (
+    local helper="$WAAPP_ACME_HELPER" tmp
+    if [[ -L "$helper" ]] || { [[ -e "$helper" ]] && ! grep -Fxq '# Managed by Zero.sh WA-App' "$helper"; }; then
+        echo "未覆盖非 Zero.sh 管理的 $helper" >&2
+        return 1
+    fi
+    if [[ "$1" == remove ]]; then
+        [[ ! -f "$helper" ]] || rm -f -- "$helper"
+        return $?
+    fi
+    ( umask 022; mkdir -p -- "${helper%/*}" ) || return 1
+    tmp=$(mktemp "${helper}.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    waapp_emit_cert_sync > "$tmp" && bash -n "$tmp" && chmod 0700 "$tmp" &&
+        mv -f -- "$tmp" "$helper"
+)
+
+# 按实际保存的证书文件名定位签发记录，泛域名证书的主域名可能与后台域名不同。
+waapp_acme_state() {
+    local crt="$1" key="$2" domain info line cmd="" deployed_crt="" deployed_key="" extra=""
+    local current old
+    domain="${crt##*/}"
+    domain="${domain%.crt}"
+    if [[ "$crt" != "$ACME_CERT_PATH/$domain.crt" || "$key" != "$ACME_CERT_PATH/$domain.key" ||
+          ! -f "$ACME_BIN" ]] || ! acme_validate_domain "$domain"; then
+        printf 'external'
+        return
+    fi
+    info=$(acme_exec --info -d "$domain" --ecc 2>/dev/null) || { printf 'external'; return; }
+    while IFS= read -r line; do
+        case "$line" in
+            Le_RealFullChainPath=*) deployed_crt="${line#*=}" ;;
+            Le_RealKeyPath=*) deployed_key="${line#*=}" ;;
+            Le_ReloadCmd=*) cmd="${line#*=}" ;;
+            Le_RealCertPath=|Le_RealCACertPath=|Le_RealCertPath=no|Le_RealCACertPath=no) ;;
+            Le_RealCertPath=*|Le_RealCACertPath=*) extra=1 ;;
+        esac
+    done <<< "$info"
+    if [[ "$crt" != "$deployed_crt" || "$key" != "$deployed_key" ]]; then
+        printf 'external'
+        return
+    fi
+    current=$(acme_zero_reload_cmd "$crt" "$key") || return 1
+    old=$(acme_zero_reload_cmd "$crt" "$key" legacy) || return 1
+    if [[ "$cmd" == "$current" ]]; then
+        printf 'ready'
+    elif [[ -z "$extra" && "$cmd" == "$old" ]]; then
+        printf 'legacy'
+    else
+        printf 'custom'
+    fi
+}
+
+waapp_register_acme() {
+    local crt="$1" key="$2" domain source cmd state
+    domain="${crt##*/}"
+    domain="${domain%.crt}"
+    source="$ACME_HOME/${domain}_ecc"
+    # --install-cert 会重新写出文件，仅在与原签发副本完全一致时登记回调。
+    if [[ -L "$crt" || -L "$key" || "$crt" -ef "$source/fullchain.cer" || "$key" -ef "$source/$domain.key" ]] ||
+       ! cmp -s "$source/fullchain.cer" "$crt" || ! cmp -s "$source/$domain.key" "$key"; then
+        echo -e "${YELLOW}与 ACME 副本不符，未覆盖。请检查主菜单 10${PLAIN}"
+        return 1
+    fi
+    cmd=$(acme_zero_reload_cmd "$crt" "$key") || return 1
+    ZERO_ACME_REGISTER_ONLY=1 acme_exec --install-cert -d "$domain" --key-file "$key" \
+        --fullchain-file "$crt" --reloadcmd "$cmd" --ecc >/dev/null || return 1
+    state=$(waapp_acme_state "$crt" "$key") && [[ "$state" == ready ]]
+}
+
+waapp_setup_cert_hook() {
+    local crt key state
+    crt=$(waapp_setting WA_TLS_CERT) && key=$(waapp_setting WA_TLS_KEY) || return 1
+    if [[ -z "$crt" ]]; then
+        waapp_hook_file remove
+        return $?
+    fi
+    waapp_hook_file install || return 1
+    state=$(waapp_acme_state "$crt" "$key") || return 1
+    if [[ "$state" == legacy ]]; then waapp_register_acme "$crt" "$key" || return 1; fi
+}
+
+waapp_configure_cert_sync() {
+    if ! waapp_setup_cert_hook; then
+        waapp_remove_legacy_timer stop || echo -e "${RED}旧定时器未能停用，请检查 zero-wa-app-cert.timer${PLAIN}"
+        return 1
+    fi
+    waapp_remove_legacy_timer || {
+        echo -e "${RED}旧定时器清理失败，请检查 zero-wa-app-cert.timer${PLAIN}"
+        return 1
+    }
+}
+
+waapp_up() {
+    waapp_compose config --quiet && waapp_compose up -d --wait --wait-timeout 180 "$@" || return 1
+    waapp_configure_cert_sync || echo -e "${YELLOW}钩子未就绪，请到「证书管理」修复${PLAIN}"
+}
+
+waapp_probe() {
+    local domain="$1" response cert="" port url
+    port=$(waapp_https_port) || return 1
+    url=$(waapp_url "$domain" "$port") || return 1
+    local -a request=(curl -q -s --noproxy '*' --connect-timeout 2 --max-time 5 --resolve "$domain:$port:127.0.0.1")
+    # 使用域名校验证书，通过本机端口检测 Caddy、后台和未登录访问的限制。
+    WAAPP_PRIVATE_TRUST=0
+    if ! response=$("${request[@]}" -f "$url/healthz"); then
+        [[ -r "$WAAPP_DIR/.env" ]] || return 1
+        cert=$(waapp_setting WA_TLS_CERT) || return 1
+        [[ -n "$cert" && -r "$cert" ]] || return 1
+        request+=(--cacert "$cert")
+        response=$("${request[@]}" -f "$url/healthz") || return 1
+        WAAPP_PRIVATE_TRUST=1
+    fi
+    [[ "$response" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]] || return 1
+    response=$("${request[@]}" -o /dev/null -w '%{http_code}' "$url/api/wa/accounts") || return 1
+    [[ "$response" == 401 ]]
+}
+
+waapp_check_https() {
+    local domain i attempts="${1:-1}" started="$SECONDS" cert expected live port
+    domain=$(waapp_setting WA_DOMAIN) || return 1
+    cert=$(waapp_setting WA_TLS_CERT) || return 1
+    port=$(waapp_https_port) || return 1
+    echo -e "${BLUE}地址  ${GREEN}$(waapp_url "$domain" "$port")${PLAIN}"
+    if ! waapp_shared_cert; then
+        echo -e "${YELLOW}旧版配置，请在「证书管理」选择证书${PLAIN}"
+        return 1
+    fi
+    printf '%s证书  %s%s\n' "$BLUE" "$PLAIN" "${cert##*/}"
+    waapp_show_cert_sync
+    for ((i=1; i<=attempts; i++)); do
+        if waapp_probe "$domain"; then
+            # 旧证书仍在有效期内时，HTTPS 请求也会成功，需另行核对实际提供的证书链。
+            if ! expected=$(waapp_chain_digest < "$cert") || ! live=$(waapp_served_digest "$domain") ||
+                [[ "$live" != "$expected" ]]; then
+                echo -e "${YELLOW}证书链不符，请在「证书管理」重载${PLAIN}"
+                return 1
+            fi
+            if (( WAAPP_PRIVATE_TRUST )); then
+                echo -e "${YELLOW}系统不信任此证书，请先确认客户端信任${PLAIN}"
+            else
+                echo -e "${GREEN}HTTPS 和后台认证均正常${PLAIN}"
+            fi
+            return 0
+        fi
+        (( SECONDS - started >= 58 )) && break
+        (( i < attempts )) && sleep 2
+    done
+    echo -e "${YELLOW}HTTPS 或认证异常，请勿登录。请查看日志。${PLAIN}"
+    return 1
+}
+
+waapp_install() (
+    local domain answer stage existing port
+    if waapp_managed; then
+        if ! waapp_shared_cert; then waapp_manage_cert; return $?; fi
+        echo -e "${YELLOW}已安装，请到「管理服务」启动${PLAIN}"
+        return 0
+    fi
+    if [[ -e "$WAAPP_DIR" || -L "$WAAPP_DIR" ]]; then
+        echo -e "${RED}$WAAPP_DIR 已存在，未覆盖${PLAIN}"
+        return 1
+    fi
+    echo -e "${BLUE}✦ WA-App 安装服务 ✦${PLAIN}"
+    domain=$(waapp_prompt_domain) || return 1
+    waapp_select_tls "$domain" || return 1
+    port=$(waapp_prompt_https_port) || return 1
+    echo -e "${YELLOW}请放行 TCP ${port}，缺少 Docker 时自动安装${PLAIN}"
+    read -r -p "${BLUE}部署 $(waapp_url "$domain" "$port")? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    waapp_dependencies "$port" || return 1
+    existing=$(docker --context default ps -aq --filter "label=com.docker.compose.project=$WAAPP_PROJECT") || return 1
+    if [[ -n "$existing" ]]; then
+        echo -e "${RED}已存在同名 Compose 项目，已取消安装${PLAIN}"
+        return 1
+    fi
+    waapp_lock_service || return 1
+    mkdir -p -- "$(dirname "$WAAPP_DIR")" || return 1
+    stage=$(mktemp -d "${WAAPP_DIR}.new.XXXXXXXX") || return 1
+    trap 'if [[ -n "$stage" && -d "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
+    if ! waapp_write_config "$stage" "$domain" "$port" ||
+       ! WAAPP_DIR="$stage" waapp_compose config --quiet ||
+       ! mv -Tn -- "$stage" "$WAAPP_DIR" || [[ -e "$stage" ]]; then
+        echo -e "${RED}配置失败，请检查目录权限和 Compose${PLAIN}"
+        return 1
+    fi
+    stage=""
+    echo -e "${YELLOW}正在启动 WA-App...${PLAIN}"
+    if ! waapp_up; then
+        echo -e "${RED}启动失败，配置已保留。请查看日志${PLAIN}"
+        return 1
+    fi
+    waapp_check_https 6 || return 1
+    echo -e "${BLUE}密码见「管理服务 → 登录信息」${PLAIN}"
+)
+
+waapp_backup() (
+    local db="$WAAPP_DIR/data/wa-app.sqlite3" dest copy
+    if [[ ! -s "$db" || -L "$db" ]]; then
+        echo -e "${RED}未找到数据库${PLAIN}"
+        return 1
+    fi
+    [[ ! -L "$WAAPP_BACKUPS" ]] && install -d -m 0700 "$WAAPP_BACKUPS" || return 1
+    dest=$(mktemp -d "$WAAPP_BACKUPS/$(date +%Y%m%d-%H%M%S).XXXXXXXX") || return 1
+    copy="$dest/data/wa-app.sqlite3"
+    # 只对已完成的独立快照使用 immutable，避免校验时依赖 WAL 辅助文件。
+    if ! install -d -m 0700 "$dest/data" "$dest/caddy" ||
+       ! cp -- "$WAAPP_DIR/.env" "$WAAPP_DIR/compose.yaml" "$dest/" ||
+       ! cp -- "$WAAPP_DIR/caddy/Caddyfile" "$dest/caddy/" ||
+       ! sqlite3 -readonly "$db" ".timeout 10000" ".backup '$copy'" ||
+       [[ "$(sqlite3 -readonly "file:$copy?immutable=1" 'PRAGMA quick_check;')" != ok ]] ||
+       ! chmod 0600 "$copy" || ! chown 10001:10001 "$dest/data" "$copy"; then
+        echo -e "${RED}备份无效，请勿使用 $dest${PLAIN}"
+        return 1
+    fi
+    echo -e "${GREEN}备份完成  $dest${PLAIN}"
+    echo -e "${YELLOW}备份含账号和消息，证书与私钥请另存${PLAIN}"
+)
+
+waapp_restore_files() {
+    local previous="$1" file
+    shift
+    echo -e "${YELLOW}正在恢复原配置...${PLAIN}"
+    for file in "$@"; do
+        if ! cp -- "$previous/$file" "$previous/$file.restore" ||
+            ! mv -f -- "$previous/$file.restore" "$WAAPP_DIR/$file"; then
+            echo -e "${RED}恢复失败，原配置位于 $previous${PLAIN}"
+            return 1
+        fi
+    done
+}
+
+waapp_restore_services() {
+    local running="$1" tls_only="$2" service
+    local -a stopped=() resume=()
+    for service in caddy wa-app wa-account-add; do
+        if ! grep -Fxq "$service" <<< "$running"; then
+            stopped+=("$service")
+        elif (( ! tls_only )) || [[ "$service" == caddy ]]; then
+            resume+=("$service")
+        fi
+    done
+    if (( ${#stopped[@]} )); then
+        # 仅恢复原先运行且配置有变的服务，避免连带启动旧版签发器或其他依赖。
+        waapp_compose stop "${stopped[@]}" || return 1
+        (( ${#resume[@]} )) || return 0
+        waapp_up --no-deps "${resume[@]}" || return 1
+    else
+        waapp_up || return 1
+    fi
+    if grep -Fxq caddy <<< "$running"; then waapp_check_https || true; fi
+}
+
+# 只迁移未改过的旧版模板。将端口归一化后核对 Compose 和 Caddyfile 的联合摘要。
+waapp_original_stack() {
+    local dir="$1" port="$2" digest
+    if [[ -n "$(waapp_setting WA_TLS_CERT)" ]]; then
+        waapp_write_stack "$dir" "$port" &&
+            cmp -s "$dir/compose.yaml" "$WAAPP_DIR/compose.yaml" &&
+            cmp -s "$dir/caddy/Caddyfile" "$WAAPP_DIR/caddy/Caddyfile"
+        return $?
+    fi
+    cp -- "$WAAPP_DIR/compose.yaml" "$dir/" && cp -- "$WAAPP_DIR/caddy/Caddyfile" "$dir/caddy/" || return 1
+    digest=$(sed -e "s/\"$port:443\"/\"PORT:443\"/g" -e "s/}:$port{uri}/}:PORT{uri}/g" \
+        "$dir/compose.yaml" "$dir/caddy/Caddyfile" | sha256sum) || return 1
+    case "${digest%% *}" in
+        56333fdfa60ae071761f5dc6fd41e0961cd1d192a9f837808b23691c1e3b7a79|\
+        035b904969d3b20f6282bd9b84f4d9e10462e440b87b97d4a1bd0ecdb512cca6|\
+        a929952b8beb2c1dd34cf5cecef546265168f8024b51bba6b171aaa5d5887b1e|\
+        c6dd016f8905f8bfbccab21c5a3611d32f3168c52c624fbb346193a27a41146c) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+waapp_apply_settings() (
+    local work next previous line pair switch_tls=0 file
+    local current_port new_port="" running rollback=0 redeploy=0
+    local -a files=(.env)
+    waapp_lock_service || return 1
+    if [[ "$1" == --tls || "$1" == --port ]]; then
+        switch_tls=1
+        current_port=$(waapp_https_port) || return 1
+        if [[ "$1" == --port ]]; then
+            new_port="$2"
+            zero_is_valid_port "$new_port" || return 1
+            WAAPP_CERT=$(waapp_setting WA_TLS_CERT) && WAAPP_KEY=$(waapp_setting WA_TLS_KEY) || return 1
+            shift
+        fi
+        shift
+        files+=(compose.yaml caddy/Caddyfile)
+    fi
+    work=$(mktemp -d "$WAAPP_DIR/.change.XXXXXXXX") || return 1
+    next="$work/next"
+    previous="$work/previous"
+    # 文件分步替换，退出或断开 SSH 时也必须把端口、Compose 和 Caddyfile 一起恢复。
+    # shellcheck disable=SC2329  # 只由本次变更的 EXIT 陷阱调用。
+    waapp_finish_change() {
+        trap - EXIT
+        trap "" INT TERM HUP
+        if (( rollback )); then
+            waapp_restore_files "$previous" "${files[@]}" || exit 1
+            if (( redeploy )) && ! waapp_restore_services "$running" "$switch_tls"; then
+                echo -e "${RED}服务恢复失败，备份位于 $previous${PLAIN}"
+                exit 1
+            fi
+            echo -e "${YELLOW}已恢复原配置，未回写数据库${PLAIN}"
+        fi
+        rm -rf -- "$work"
+    }
+    trap 'waapp_finish_change' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    mkdir -p "$next/caddy" "$previous/caddy" || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -n "$new_port" && "$line" == WA_HTTPS_PORT=* ]]; then continue; fi
+        if (( switch_tls )) && [[ "$line" == WA_TLS_CERT=* || "$line" == WA_TLS_KEY=* ]]; then continue; fi
+        for pair in "$@"; do
+            if [[ "${line%%=*}" == "${pair%%=*}" ]]; then
+                line="$pair"
+                break
+            fi
+        done
+        printf '%s\n' "$line" || return 1
+    done < "$WAAPP_DIR/.env" > "$next/.env" || return 1
+    if (( switch_tls )); then
+        waapp_original_stack "$previous" "$current_port" || {
+            echo -e "${RED}配置文件有改动，已取消覆盖${PLAIN}"
+            return 1
+        }
+        if [[ -n "$new_port" ]]; then
+            printf 'WA_HTTPS_PORT=%s\n' "$new_port" >> "$next/.env" || return 1
+        fi
+        [[ -n "${WAAPP_CERT:-}" && -n "${WAAPP_KEY:-}" ]] || return 1
+        printf 'WA_TLS_CERT=%s\nWA_TLS_KEY=%s\n' "$WAAPP_CERT" "$WAAPP_KEY" >> "$next/.env" || return 1
+        waapp_write_stack "$next" "${new_port:-$current_port}" || return 1
+        WAAPP_DIR="$next" waapp_compose config --quiet || return 1
+    else
+        WAAPP_ENV_FILE="$next/.env" waapp_compose config --quiet || return 1
+    fi
+    running=$(waapp_compose ps --status running --services) || return 1
+    if cmp -s "$WAAPP_DIR/.env" "$next/.env"; then
+        if (( ! switch_tls )); then
+            echo -e "${GREEN}配置未变${PLAIN}"
+            return 0
+        elif grep -Fxq caddy <<< "$running"; then
+            waapp_reload_cert
+            return $?
+        fi
+        # 同一证书且 Caddy 已停，按确认提示正常启动。
+    fi
+    if [[ -n "$new_port" ]] && waapp_tcp_port_busy "$new_port"; then
+        echo -e "${RED}TCP $new_port 已被占用，未修改${PLAIN}"
+        return 1
+    fi
+    cp -- "$WAAPP_DIR/.env" "$previous/.env" || return 1
+    rollback=1
+    for file in "${files[@]}"; do
+        mv -f -- "$next/$file" "$WAAPP_DIR/$file" || return 1
+    done
+    redeploy=1
+    waapp_up && waapp_check_https 6 || return 1
+    rollback=0
+    echo -e "${GREEN}新配置已生效${PLAIN}"
+)
+
+waapp_show_cert_sync() {
+    local crt key state
+    crt=$(waapp_setting WA_TLS_CERT) && key=$(waapp_setting WA_TLS_KEY) || return 1
+    state=$(waapp_acme_state "$crt" "$key") || return 1
+    case "$state" in
+        ready)
+            if [[ -x "$WAAPP_ACME_HELPER" ]] && grep -Fxq '# Managed by Zero.sh WA-App' "$WAAPP_ACME_HELPER"; then
+                echo -e "${BLUE}续期  ${GREEN}自动重载${PLAIN}"
+                return 0
+            fi ;;
+        external) echo -e "${BLUE}续期  ${YELLOW}手动重载（未匹配 ACME）${PLAIN}"; return 0 ;;
+        custom) echo -e "${BLUE}续期  ${YELLOW}自定义钩子${PLAIN}"; return 0 ;;
+    esac
+    echo -e "${BLUE}续期  ${YELLOW}请选「修复钩子」${PLAIN}"
+}
+
+waapp_reload_cert() {
+    waapp_sync_cert force && waapp_check_https 6
+}
+
+waapp_manage_cert() {
+    local domain cert option answer
+    domain=$(waapp_setting WA_DOMAIN) && cert=$(waapp_setting WA_TLS_CERT) || return 1
+    if waapp_shared_cert; then
+        echo -e "${BLUE}✦ WA-App 证书管理 ✦${PLAIN}"
+        printf '%s域名  %s%s\n%s证书  %s%s\n' "$BLUE" "$PLAIN" "$domain" "$BLUE" "$PLAIN" "${cert##*/}"
+        openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed "s/^notAfter=/${BLUE}到期  ${PLAIN}/"
+        waapp_show_cert_sync
+        echo
+        zero_menu_items 返回上级 更换证书 重载证书 修复钩子
+        option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+        case "$option" in
+            1) ;;
+            2) waapp_lock_service && waapp_reload_cert; return $? ;;
+            3) waapp_lock_service && waapp_configure_cert_sync && waapp_sync_cert auto && waapp_show_cert_sync; return $? ;;
+            0) return 0 ;;
+            *) show_invalid_option; return 1 ;;
+        esac
+    fi
+    waapp_select_tls "$domain" || return 1
+    read -r -p "${BLUE}应用证书并启动服务? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    waapp_apply_settings --tls
+}
+
+waapp_change_domain() {
+    local domain answer port
+    domain=$(waapp_prompt_domain) || return 1
+    [[ "$domain" != "$(waapp_setting WA_DOMAIN)" ]] || return 0
+    waapp_select_tls "$domain" || return 1
+    port=$(waapp_https_port) || return 1
+    read -r -p "${BLUE}切换到 $(waapp_url "$domain" "$port")? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    waapp_apply_settings --tls "WA_DOMAIN=$domain"
+}
+
+waapp_change_port() {
+    local current port domain answer
+    current=$(waapp_https_port) && domain=$(waapp_setting WA_DOMAIN) || return 1
+    echo -e "${BLUE}当前地址${PLAIN} $(waapp_url "$domain" "$current")"
+    port=$(waapp_prompt_https_port "$current") || return 1
+    [[ "$port" != "$current" ]] || return 0
+    echo -e "${YELLOW}请放行 TCP $port · 切换时短暂断开${PLAIN}"
+    read -r -p "${BLUE}切换到 $(waapp_url "$domain" "$port")? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    waapp_apply_settings --port "$port"
+}
+
+waapp_reset_password() {
+    local answer password
+    read -r -p "${YELLOW}重置密码并启动服务? 旧登录失效 [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    password=$(openssl rand -hex 16) && [[ ${#password} == 32 ]] || return 1
+    waapp_apply_settings "WA_APP_AUTH_PASSWORD=$password"
+}
+
+waapp_pull_digest() {
+    local image="$1" digest
+    docker --context default pull "$image" >&2 || return 1
+    digest=$(docker --context default image inspect --format '{{index .RepoDigests 0}}' "$image") || return 1
+    digest="${digest##*@}"
+    [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+
+waapp_update() {
+    local answer app add caddy app_rev add_rev
+    local format='{{index .Config.Labels "org.opencontainers.image.revision"}}'
+    read -r -p "${BLUE}备份并更新镜像? 服务会重启 [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    if ! app=$(waapp_pull_digest "$WAAPP_REGISTRY/wa-app-service:latest") ||
+       ! add=$(waapp_pull_digest "$WAAPP_REGISTRY/wa-account-add-service:latest") ||
+       ! caddy=$(waapp_pull_digest caddy:2-alpine); then
+        echo -e "${RED}获取镜像失败，原配置未改动${PLAIN}"
+        return 1
+    fi
+    app_rev=$(docker --context default image inspect --format "$format" "$WAAPP_REGISTRY/wa-app-service@$app") || return 1
+    add_rev=$(docker --context default image inspect --format "$format" "$WAAPP_REGISTRY/wa-account-add-service@$add") || return 1
+    if [[ ! "$app_rev" =~ ^[a-f0-9]{40}$ || "$app_rev" != "$add_rev" ]]; then
+        echo -e "${RED}镜像版本不一致，已取消更新${PLAIN}"
+        return 1
+    fi
+    if [[ "$app" == "$(waapp_setting WA_APP_DIGEST)" && "$add" == "$(waapp_setting WA_ADD_DIGEST)" &&
+          "$caddy" == "$(waapp_setting WA_CADDY_DIGEST)" ]]; then
+        echo -e "${GREEN}镜像已经是最新版本${PLAIN}"
+        return 0
+    fi
+    waapp_backup || return 1
+    waapp_apply_settings "WA_APP_DIGEST=$app" "WA_ADD_DIGEST=$add" "WA_CADDY_DIGEST=$caddy"
+}
+
+waapp_remove() {
+    local answer
+    read -r -p "${RED}移除容器和网络，保留数据? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    waapp_lock_service && waapp_compose down || return 1
+    waapp_remove_legacy_timer || echo -e "${YELLOW}请检查旧定时器是否已停用${PLAIN}"
+    waapp_hook_file remove || return 1
+    echo -e "${GREEN}已移除，选择「启动服务」可恢复${PLAIN}"
+}
+
+waapp_action() (
+    local action="$1" port
+    clear
+    # 菜单之间互斥，停在提示页不会阻塞证书续期。
+    exec 8>/run/zero-wa-app.lock.menu || return 1
+    flock -n 8 || { echo -e "${YELLOW}操作进行中，请稍后重试${PLAIN}"; return 1; }
+    if [[ "$action" != install ]] && ! waapp_managed; then
+        echo -e "${RED}未找到 WA-App，请先安装${PLAIN}"
+        return 1
+    fi
+    case "$action" in
+        start|stop|restart|migrate) waapp_lock_service || return 1 ;;
+    esac
+    case "$action" in
+        start|restart|port|password|update)
+            waapp_shared_cert || { echo -e "${YELLOW}请先到「证书管理」选证书${PLAIN}"; return 1; }
+            waapp_check_cert "$(waapp_setting WA_DOMAIN)" "$(waapp_setting WA_TLS_CERT)" "$(waapp_setting WA_TLS_KEY)" || return 1
+            ;;
+    esac
+    case "$action" in
+        install) waapp_install ;;
+        migrate) waapp_configure_cert_sync && waapp_sync_cert auto ;;
+        status) waapp_compose ps -a && waapp_check_https ;;
+        login)
+            port=$(waapp_https_port) || return 1
+            echo -e "${BLUE}地址  ${GREEN}$(waapp_url "$(waapp_setting WA_DOMAIN)" "$port")${PLAIN}"
+            printf '%s密码  %s%s%s\n' "$BLUE" "$GREEN" "$(waapp_setting WA_APP_AUTH_PASSWORD)" "$PLAIN"
+            echo -e "${YELLOW}请勿分享密码或截图${PLAIN}"
+            ;;
+        domain) waapp_change_domain ;;
+        port) waapp_change_port ;;
+        cert) waapp_manage_cert ;;
+        password) waapp_reset_password ;;
+        start) waapp_up && waapp_check_https 6 ;;
+        stop)
+            waapp_compose stop || return 1
+            waapp_remove_legacy_timer || echo -e "${YELLOW}请检查旧定时器是否已停用${PLAIN}"
+            echo -e "${GREEN}WA-App 已停止${PLAIN}"
+            ;;
+        restart) waapp_compose restart && waapp_up && waapp_check_https 6 ;;
+        logs) waapp_compose logs --tail 80 --timestamps ;;
+        backup) waapp_backup ;;
+        update) waapp_update ;;
+        remove) waapp_remove ;;
+        *) return 1 ;;
+    esac
+)
+
+waapp_manage_service() {
+    local option
+    local -a actions=("" status login domain password start stop restart logs backup cert port)
+    if ! waapp_managed; then
+        echo -e "${RED}未找到 WA-App，请先安装${PLAIN}"
+        pause_enter_and_clear
+        return
+    fi
+    while true; do
+        clear
+        echo -e "${BLUE}✦ WA-App 服务管理 ✦${PLAIN}"
+        zero_menu_items 返回上级 查看状态 登录信息 修改域名 重置密码 \
+            启动服务 停止服务 重启服务 查看日志 备份数据 证书管理 修改端口
+        option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+        case "$option" in
+            [1-9]|10|11) waapp_action "${actions[option]}"; pause_enter_and_clear ;;
+            0) return 0 ;;
+            *) show_invalid_option ;;
+        esac
+    done
+}
+
+waapp_menu() {
+    local option
+    umask 077
+    unset WAAPP_CERT WAAPP_KEY WA_TLS_CERT WA_TLS_KEY
+    unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES WAAPP_ENV_FILE
+    unset WA_DOMAIN WA_APP_DIGEST WA_ADD_DIGEST WA_CADDY_DIGEST WA_SERVICE_TOKEN WA_APP_AUTH_PASSWORD
+    unset WA_COMMON_PROXY WA_ACCOUNT_ADD_ANDROID_SIGNER_TARGET WA_ACCOUNT_ADD_IOS_SIGNER_TARGET
+    if waapp_managed && waapp_legacy_timer_present; then
+        waapp_action migrate || echo -e "${YELLOW}迁移未完成，请到「证书管理」检查${PLAIN}"
+        pause_enter_and_clear
+    fi
+    while true; do
+        clear
+        echo -e "${BLUE}✦ WA-App_Ver.1.6.1 ✦${PLAIN}"
+        zero_menu_items 返回主页 安装服务 管理服务 更新内核 删除服务
+        option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+        case "$option" in
+            1) waapp_action install; pause_enter_and_clear ;;
+            2) waapp_manage_service ;;
+            3) waapp_action update; pause_enter_and_clear ;;
+            4) waapp_action remove; pause_enter_and_clear ;;
+            0) return 0 ;;
+            *) show_invalid_option ;;
+        esac
+    done
+}
+
 # BEGIN ZERO_VOLTO_MODULE
 volto_emit_manager_script() {
     cat <<'__ZERO_VOLTO_MANAGER_SCRIPT_V1__'
@@ -11660,17 +12854,18 @@ volto_emit_manager_script() {
 # Surge：https://manual.nssurge.com/policies/masque.html
 # shellcheck disable=SC2016
 
-VOLTO_MANAGER_VERSION="1.0.19"
+VOLTO_MANAGER_VERSION="1.0.26"
 VOLTO_SOURCE="${BASH_SOURCE[0]}"
 VOLTO_DIR="/etc/volto"
 VOLTO_BIN="/usr/local/bin/volto"
 VOLTO_MANAGER="/usr/local/sbin/volto-manager"
 VOLTO_SERVICE="volto.service"
 VOLTO_UNIT="/etc/systemd/system/volto.service"
+# 仅用于识别和清理旧版安装的证书轮询任务。
 VOLTO_CERT_SERVICE="volto-cert-sync.service"
 VOLTO_CERT_TIMER="volto-cert-sync.timer"
-VOLTO_CERT_UNIT="/etc/systemd/system/volto-cert-sync.service"
-VOLTO_CERT_TIMER_UNIT="/etc/systemd/system/volto-cert-sync.timer"
+VOLTO_CERT_UNIT="${VOLTO_UNIT%/*}/$VOLTO_CERT_SERVICE"
+VOLTO_CERT_TIMER_UNIT="${VOLTO_UNIT%/*}/$VOLTO_CERT_TIMER"
 VOLTO_LEGACY_BACKUP_ROOT="/var/backups/volto-manager"
 VOLTO_LOCK="/run/lock/volto-manager.lock"
 VOLTO_USER="volto"
@@ -11708,7 +12903,10 @@ ask_yes() { local answer; read -r -p "$(prompt_text "$1 [y/N]: ")" answer || ret
 norm_choice() {
     local v="${1#"${1%%[![:space:]]*}"}"
     v="${v%"${v##*[![:space:]]}"}"
-    [[ "$v" =~ ^[0-9]+$ ]] && v=$((10#$v))
+    if [[ "$v" =~ ^[0-9]+$ ]]; then
+        v="${v#"${v%%[!0]*}"}"
+        v="${v:-0}"
+    fi
     printf '%s' "$v"
 }
 
@@ -11997,8 +13195,10 @@ validate_settings() {
 detect_endpoint() {
     local address url try_v4=1 try_v6=1
     if command -v ip >/dev/null 2>&1; then
-        ip -4 route get 1.1.1.1 2>/dev/null | grep -Evq 'unreachable|prohibit|blackhole|throw|dev lo|src (0\.|127\.|169\.254\.)' || try_v4=0
-        ip -6 route get 2001:4860:4860::8888 2>/dev/null | grep -Evq 'unreachable|prohibit|blackhole|throw|dev lo' || try_v6=0
+        ip -4 route get 1.1.1.1 2>/dev/null |
+            awk '!/unreachable|prohibit|blackhole|throw|dev lo|src (0\.|127\.|169\.254\.)/ {found=1} END {exit !found}' || try_v4=0
+        ip -6 route get 2001:4860:4860::8888 2>/dev/null |
+            awk '!/unreachable|prohibit|blackhole|throw|dev lo/ {found=1} END {exit !found}' || try_v6=0
     fi
     if (( try_v4 )); then
         for url in https://api64.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
@@ -12062,6 +13262,11 @@ new_revision() {
     fi
 }
 
+certificate_renewal_hint() {
+    info '使用 Zero 脚本的 ACME 续期钩子时，证书更新后会自动重载 Volto。'
+    info "其他证书请在续期后以 root 执行 $VOLTO_MANAGER --renew-cert。"
+}
+
 choose_certificate() {
     local file="$1" option sni cert key selected i default=1 current_sni cert_default key_default
     local -a files=()
@@ -12092,7 +13297,7 @@ choose_certificate() {
     for ((i=0; i<${#files[@]}; i++)); do menu_items "$((i+1)). ${files[$i]}" >&2; done
     menu_items '0. 自定义证书路径' >&2
     read -r -p "$(prompt_text '选择已有证书 [默认 0]: ')" selected || return 1
-    selected="${selected:-0}"
+    selected=$(norm_choice "${selected:-0}")
     if [[ "$selected" == 0 ]]; then
         cert_default=$(jq -r '.cert_source' "$file") && key_default=$(jq -r '.key_source' "$file") || return 1
         read -r -p "$(prompt_text "完整证书链 PEM 路径${cert_default:+ (默认: $cert_default)}: ")" cert || return 1
@@ -12111,6 +13316,8 @@ choose_certificate() {
     json_edit "$file" --arg sni "$sni" --arg cert "$cert" --arg key "$key" \
         --arg mode "$([[ "$option" == 2 ]] && printf ca || printf pin)" \
         '.sni=$sni | .verify_name=$sni | .certificate_mode="import" | .verify_mode=$mode | .cert_source=$cert | .key_source=$key' || return 1
+    certificate_renewal_hint
+    if [[ "$option" == 3 ]]; then warn '证书续期后，请同步更新 Surge 中固定的证书指纹。'; fi
     VOLTO_CERT_CHANGED=1
 }
 
@@ -12239,6 +13446,26 @@ recover_transaction() {
     ok '已恢复之前的版本及服务启停状态。'
 }
 
+reload_renewed_certificate() {
+    local revision="$1" pid since messages i
+    pid=$(systemctl show -p MainPID --value "$VOLTO_SERVICE") || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    # ExecReload 只负责发送 HUP。加载失败时旧配置仍在监听，不能只检查 UDP 端口。
+    since=$(date -u '+%Y-%m-%d %H:%M:%S.%6N UTC') || return 1
+    systemctl reload "$VOLTO_SERVICE" || return 1
+    for ((i=0; i<12; i++)); do
+        messages=$(journalctl --no-pager -q -o cat --since="$since" \
+            "_SYSTEMD_UNIT=$VOLTO_SERVICE" "_PID=$pid" 2>/dev/null) || break
+        if [[ "$messages" == *"configuration reloaded; new connections will use it"* ]]; then
+            service_healthy "$revision"
+            return $?
+        fi
+        sleep 0.25
+    done
+    warn '未能从 Volto 日志确认本次重载，尝试重启服务。'
+    return 1
+}
+
 apply_revision() {
     local revision="$1" binary="${2:-$VOLTO_BIN}" old active=0 tx="$VOLTO_DIR/.transaction"
     old=$(current_revision) || return 1
@@ -12260,9 +13487,14 @@ apply_revision() {
         return 1
     fi
     atomic_link "$revision" || return 1
-    if (( active )) && ! { systemctl restart "$VOLTO_SERVICE" && service_healthy "$revision"; }; then
-        error '应用后服务未正常监听，回滚本次变更。'
-        return 1
+    if (( active )); then
+        # 续期只更新证书，使用已有的 ExecReload 让新连接读取新证书。
+        if [[ "$VOLTO_ACTION" == renew_certificate ]] && reload_renewed_certificate "$revision"; then
+            ok 'Volto 已重载证书。'
+        elif ! systemctl restart "$VOLTO_SERVICE" || ! service_healthy "$revision"; then
+            error '应用后服务未正常监听，回滚本次变更。'
+            return 1
+        fi
     fi
     rm -f -- "$tx/ready" || return 1
     rm -rf -- "$tx" || return 1
@@ -12313,46 +13545,61 @@ WantedBy=multi-user.target
 EOF
 }
 
-sync_certificate_timer() {
-    local changed=0
-    cat > "$VOLTO_WORK/cert-sync.service" <<EOF
-[Unit]
-Description=Sync renewed Volto certificate
+legacy_cert_timer_present() {
+    [[ -e "$VOLTO_CERT_TIMER_UNIT" || -L "$VOLTO_CERT_TIMER_UNIT" ||
+       -e "$VOLTO_CERT_UNIT" || -L "$VOLTO_CERT_UNIT" ||
+       -L "${VOLTO_UNIT%/*}/timers.target.wants/$VOLTO_CERT_TIMER" ]]
+}
 
-[Service]
-Type=oneshot
-ExecStart=$VOLTO_MANAGER --renew-cert
-UMask=0077
-EOF
-    cat > "$VOLTO_WORK/cert-sync.timer" <<EOF
-[Unit]
-Description=Check Volto certificate every 5 minutes
-
-[Timer]
-OnActiveSec=2min
-OnUnitActiveSec=5min
-Unit=$VOLTO_CERT_SERVICE
-
-[Install]
-WantedBy=timers.target
-EOF
-    if ! cmp -s "$VOLTO_WORK/cert-sync.service" "$VOLTO_CERT_UNIT"; then
-        atomic_install "$VOLTO_WORK/cert-sync.service" "$VOLTO_CERT_UNIT" 644 || return 1
-        changed=1
+remove_legacy_cert_timer() {
+    local file link="${VOLTO_UNIT%/*}/timers.target.wants/$VOLTO_CERT_TIMER" target
+    legacy_cert_timer_present || return 0
+    is_managed || return 1
+    # 旧版单元没有管理标记，先核对原有描述和调用目标，再停用和删除。
+    for file in "$VOLTO_CERT_TIMER_UNIT" "$VOLTO_CERT_UNIT"; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        if [[ ! -f "$file" || -L "$file" || ! -O "$file" ]]; then
+            error "已保留无法确认来源的文件 $file"; return 1
+        fi
+        if [[ "$file" == "$VOLTO_CERT_TIMER_UNIT" ]]; then
+            if ! grep -Fqx 'Description=Check Volto certificate every 5 minutes' "$file" ||
+                ! grep -Fqx "Unit=$VOLTO_CERT_SERVICE" "$file"; then
+                error "已保留自定义定时器 $file"; return 1;
+            fi
+        else
+            if ! grep -Fqx 'Description=Sync renewed Volto certificate' "$file" ||
+                ! grep -Fqx "ExecStart=$VOLTO_MANAGER --renew-cert" "$file"; then
+                error "已保留自定义服务 $file"; return 1;
+            fi
+        fi
+    done
+    if [[ -L "$link" ]]; then
+        target=$(readlink "$link") || return 1
+        [[ "$target" == "$VOLTO_CERT_TIMER_UNIT" || "$target" == "../$VOLTO_CERT_TIMER" ]] || {
+            error "已保留自定义链接 $link"; return 1;
+        }
     fi
-    if ! cmp -s "$VOLTO_WORK/cert-sync.timer" "$VOLTO_CERT_TIMER_UNIT"; then
-        atomic_install "$VOLTO_WORK/cert-sync.timer" "$VOLTO_CERT_TIMER_UNIT" 644 || return 1
-        changed=1
+    if [[ -f "$VOLTO_CERT_TIMER_UNIT" ]]; then
+        systemctl disable --now "$VOLTO_CERT_TIMER" || return 1
+    elif [[ -L "$link" ]] && systemctl is-active --quiet "$VOLTO_CERT_TIMER"; then
+        systemctl stop "$VOLTO_CERT_TIMER" || return 1
     fi
-    if (( changed )); then systemctl daemon-reload || return 1; fi
-    systemctl enable --now "$VOLTO_CERT_TIMER"
+    if [[ -f "$VOLTO_CERT_UNIT" ]] && systemctl is-active --quiet "$VOLTO_CERT_SERVICE"; then
+        systemctl stop "$VOLTO_CERT_SERVICE" || return 1
+    fi
+    if [[ -L "$link" ]]; then rm -f -- "$link" || return 1; fi
+    rm -f -- "$VOLTO_CERT_TIMER_UNIT" "$VOLTO_CERT_UNIT" && systemctl daemon-reload || return 1
+    ok '已移除旧版 Volto 证书检查定时器。'
+    if [[ "$VOLTO_ACTION" != uninstall_service ]] && jq -e '.certificate_mode == "import"' "$VOLTO_DIR/current/settings.json" >/dev/null; then
+        certificate_renewal_hint
+    fi
 }
 
 firewall_hint() {
     local port="$1"
     warn "请在系统防火墙和服务商安全组放行入口地址对应的 IPv4 / IPv6 UDP ${port}。"
     info 'IPv6 入口需要客户端网络支持 IPv6；本地监听成功不代表公网可达。'
-    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
+    if command -v ufw >/dev/null 2>&1 && ufw status | awk '/^Status: active/ {found=1} END {exit !found}'; then
         info "当前 UFW 已启用，可执行：sudo ufw allow $port/udp"
     fi
 }
@@ -12360,8 +13607,8 @@ firewall_hint() {
 install_service() {
     local port endpoint username password congestion listen load
     if [[ -e "$VOLTO_DIR" || -L "$VOLTO_DIR" || -e "$VOLTO_BIN" || -L "$VOLTO_BIN" ||
-          -e "$VOLTO_UNIT" || -L "$VOLTO_UNIT" || -e "$VOLTO_MANAGER" || -L "$VOLTO_MANAGER" ||
-          -e "$VOLTO_CERT_UNIT" || -L "$VOLTO_CERT_UNIT" || -e "$VOLTO_CERT_TIMER_UNIT" || -L "$VOLTO_CERT_TIMER_UNIT" ]]; then
+          -e "$VOLTO_UNIT" || -L "$VOLTO_UNIT" || -e "$VOLTO_MANAGER" || -L "$VOLTO_MANAGER" ]] ||
+        legacy_cert_timer_present; then
         error '检测到已有 volto 文件，请使用原管理方式或先备份卸载。'; return 1
     fi
     load=$(systemctl show -p LoadState --value "$VOLTO_SERVICE") || return 1
@@ -12395,7 +13642,7 @@ install_service() {
         atomic_install "$VOLTO_WORK/volto.service" "$VOLTO_UNIT" 644 &&
         atomic_install "$VOLTO_SOURCE" "$VOLTO_MANAGER" 755 && atomic_link "$VOLTO_NEW" || return 1
     if ! systemctl daemon-reload || ! systemctl enable "$VOLTO_SERVICE" ||
-        ! systemctl start "$VOLTO_SERVICE" || ! service_healthy "$VOLTO_NEW" || ! sync_certificate_timer; then
+        ! systemctl start "$VOLTO_SERVICE" || ! service_healthy "$VOLTO_NEW"; then
         error '安装后服务启动失败。'; service_hint; return 1;
     fi
     VOLTO_INSTALLING=0; VOLTO_NEW=''
@@ -12405,24 +13652,20 @@ install_service() {
 }
 
 cleanup_install() {
-    local unit load stopped=1
+    local load
     (( VOLTO_INSTALLING )) || return 0
     is_managed || return 1
     warn '撤销未完成的首次安装...'
     systemctl daemon-reload >/dev/null 2>&1 || true
-    for unit in "$VOLTO_CERT_TIMER" "$VOLTO_CERT_SERVICE" "$VOLTO_SERVICE"; do
-        if load=$(systemctl show -p LoadState --value "$unit"); then
-            if [[ "$load" != not-found ]]; then systemctl stop "$unit" || stopped=0; fi
-        else stopped=0
-        fi
-    done
-    (( stopped )) || { error '服务未能完全停止，已保留安装文件，请重试卸载。'; return 1; }
-    systemctl disable "$VOLTO_CERT_TIMER" "$VOLTO_SERVICE" >/dev/null 2>&1 || true
-    rm -f -- "$VOLTO_UNIT" "$VOLTO_BIN" "$VOLTO_MANAGER" "$VOLTO_CERT_UNIT" "$VOLTO_CERT_TIMER_UNIT" || return 1
-    rm -f -- "${VOLTO_UNIT%/*}/multi-user.target.wants/$VOLTO_SERVICE" \
-        "${VOLTO_UNIT%/*}/timers.target.wants/$VOLTO_CERT_TIMER" || return 1
+    if ! load=$(systemctl show -p LoadState --value "$VOLTO_SERVICE") ||
+        { [[ "$load" != not-found ]] && ! systemctl stop "$VOLTO_SERVICE"; }; then
+        error '服务未能完全停止，已保留安装文件，请重试卸载。'; return 1;
+    fi
+    systemctl disable "$VOLTO_SERVICE" >/dev/null 2>&1 || true
+    rm -f -- "$VOLTO_UNIT" "$VOLTO_BIN" "$VOLTO_MANAGER" || return 1
+    rm -f -- "${VOLTO_UNIT%/*}/multi-user.target.wants/$VOLTO_SERVICE" || return 1
     systemctl daemon-reload || return 1
-    systemctl reset-failed "$VOLTO_SERVICE" "$VOLTO_CERT_SERVICE" "$VOLTO_CERT_TIMER" >/dev/null 2>&1 || true
+    systemctl reset-failed "$VOLTO_SERVICE" >/dev/null 2>&1 || true
     if getent passwd "$VOLTO_USER" >/dev/null; then userdel "$VOLTO_USER" || return 1; fi
     if getent group "$VOLTO_USER" >/dev/null; then groupdel "$VOLTO_USER" || return 1; fi
     rm -rf -- "$VOLTO_DIR" || return 1
@@ -12443,6 +13686,7 @@ show_status() {
     systemctl --no-pager --full status "$VOLTO_SERVICE" || true
     printf '\n内核：'; binary_version "$VOLTO_BIN"; printf '\n'
     jq 'del(.users[].password)' "$revision/settings.json" || return 1
+    if jq -e '.certificate_mode == "import"' "$revision/settings.json" >/dev/null; then certificate_renewal_hint; fi
     info 'Surge 节点配置：sudo volto-manager --show-surge'
     openssl x509 -in "$revision/cert.pem" -noout -enddate
 }
@@ -12582,7 +13826,7 @@ modify_transport() {
     congestion=$(choose_congestion "$congestion") || return 1
     family=$(jq -er '.ip_family_preference' "$old/settings.json") || return 1
     case "$family" in system) default=1;; ipv4) default=2;; ipv6) default=3;; *) return 1;; esac
-    menu_items '1. 遵循系统设置' '2. 优先 IPv4 (默认)' '3. 优先 IPv6'
+    menu_items '1. 遵循系统设置' '2. 优先 IPv4' '3. 优先 IPv6'
     read -r -p "$(prompt_text "出站 IP 优先级 [回车保留 $default]: ")" option || return 1
     case "${option:-$default}" in
         1) family=system;; 2) family=ipv4;; 3) family=ipv6;;
@@ -12626,46 +13870,41 @@ update_core() {
 }
 
 uninstall_service() {
-    local unit load file
+    local load file
     is_managed || { error '未找到本脚本管理的安装。'; return 1; }
     ask_yes '删除服务、配置、证书及旧版自动备份? 不创建备份' || return 0
-    for unit in "$VOLTO_CERT_TIMER" "$VOLTO_CERT_SERVICE" "$VOLTO_SERVICE"; do
-        load=$(systemctl show -p LoadState --value "$unit") || return 1
-        if [[ "$load" != not-found ]]; then
-            systemctl stop "$unit" || { error "停止 $unit 失败，尚未删除文件。"; return 1; }
-        fi
-    done
-    for unit in "$VOLTO_CERT_TIMER" "$VOLTO_SERVICE"; do
-        file="${VOLTO_UNIT%/*}/$unit"
-        if [[ -e "$file" || -L "$file" ]]; then
-            systemctl disable "$unit" || { error "禁用 $unit 失败，尚未删除文件。"; return 1; }
-        fi
-    done
+    remove_legacy_cert_timer || return 1
+    load=$(systemctl show -p LoadState --value "$VOLTO_SERVICE") || return 1
+    if [[ "$load" != not-found ]]; then
+        systemctl stop "$VOLTO_SERVICE" || { error "停止 $VOLTO_SERVICE 失败。"; return 1; }
+    fi
+    if [[ -e "$VOLTO_UNIT" || -L "$VOLTO_UNIT" ]]; then
+        systemctl disable "$VOLTO_SERVICE" || { error "禁用 $VOLTO_SERVICE 失败。"; return 1; }
+    fi
     if getent passwd "$VOLTO_USER" >/dev/null; then
         userdel "$VOLTO_USER" || { error '系统用户未移除，请检查是否有其他进程使用后重试卸载。'; return 1; }
     fi
     if getent group "$VOLTO_USER" >/dev/null; then
         groupdel "$VOLTO_USER" || { error '系统组未移除，请检查后重试卸载。'; return 1; }
     fi
-    if ! rm -f -- "$VOLTO_UNIT" "$VOLTO_BIN" "$VOLTO_MANAGER" "$VOLTO_CERT_UNIT" "$VOLTO_CERT_TIMER_UNIT" ||
-        ! rm -f -- "${VOLTO_UNIT%/*}/multi-user.target.wants/$VOLTO_SERVICE" \
-            "${VOLTO_UNIT%/*}/timers.target.wants/$VOLTO_CERT_TIMER" ||
-        ! rm -rf -- "$VOLTO_UNIT.d" "$VOLTO_CERT_UNIT.d" "$VOLTO_CERT_TIMER_UNIT.d" ||
+    if ! rm -f -- "$VOLTO_UNIT" "$VOLTO_BIN" "$VOLTO_MANAGER" ||
+        ! rm -f -- "${VOLTO_UNIT%/*}/multi-user.target.wants/$VOLTO_SERVICE" ||
+        ! rm -rf -- "$VOLTO_UNIT.d" ||
         ! systemctl daemon-reload; then
         error '卸载未完成，请检查上方错误后重试。'; return 1;
     fi
-    systemctl reset-failed "$VOLTO_SERVICE" "$VOLTO_CERT_SERVICE" "$VOLTO_CERT_TIMER" >/dev/null 2>&1 || true
+    systemctl reset-failed "$VOLTO_SERVICE" >/dev/null 2>&1 || true
     if ! rm -rf -- "$VOLTO_LEGACY_BACKUP_ROOT" "$VOLTO_DIR"; then
         error '配置或旧版备份未能完全删除，请检查上方错误。'; return 1;
     fi
-    for file in "$VOLTO_UNIT" "$VOLTO_BIN" "$VOLTO_MANAGER" "$VOLTO_CERT_UNIT" "$VOLTO_CERT_TIMER_UNIT" \
+    for file in "$VOLTO_UNIT" "$VOLTO_BIN" "$VOLTO_MANAGER" \
         "$VOLTO_DIR" "$VOLTO_LEGACY_BACKUP_ROOT"; do
         [[ ! -e "$file" && ! -L "$file" ]] || { error "卸载仍有残留：$file"; return 1; }
     done
     # All service mutations are complete. A later process may create a fresh lock.
     VOLTO_WRITING=0
     rm -f -- "$VOLTO_LOCK" || return 1
-    ok '服务、定时器、用户、内核、管理脚本、配置、证书及旧版自动备份已移除，未创建备份。'
+    ok '服务、用户、内核、管理脚本、配置、证书及旧版自动备份已移除，未创建备份。'
     warn '手动创建的防火墙规则请按需移除。'
 }
 
@@ -12796,7 +14035,12 @@ run_action() (
         *)
             [[ ! -L "$VOLTO_LOCK" ]] || return 1
             exec 9>"$VOLTO_LOCK" || return 1
-            flock -n 9 || { error '另一个窗口正在修改，请稍后再试。'; return 1; }
+            # 续期由 ACME 单次触发，遇到同时进行的管理操作时允许等待。
+            if [[ "$VOLTO_ACTION" == renew_certificate ]]; then
+                flock -w 120 9 || { error '等待 Volto 管理锁超时。'; return 1; }
+            else
+                flock -n 9 || { error '另一个窗口正在修改，请稍后再试。'; return 1; }
+            fi
             [[ /proc/self/fd/9 -ef "$VOLTO_LOCK" ]] || { error '安装状态刚刚变化，请重新执行操作。'; return 1; }
             VOLTO_WRITING=1
             ;;
@@ -12815,13 +14059,6 @@ run_action() (
     if (( VOLTO_WRITING )) && [[ "$VOLTO_ACTION" != uninstall_service ]]; then refresh_manager || return 1; fi
     "$@"
 )
-
-cert_timer_ready() {
-    [[ -f "$VOLTO_CERT_UNIT" && -f "$VOLTO_CERT_TIMER_UNIT" && -x "$VOLTO_MANAGER" ]] &&
-        grep -Fqx "ExecStart=$VOLTO_MANAGER --renew-cert" "$VOLTO_CERT_UNIT" 2>/dev/null &&
-        systemctl is-enabled --quiet "$VOLTO_CERT_TIMER" 2>/dev/null &&
-        systemctl is-active --quiet "$VOLTO_CERT_TIMER" 2>/dev/null
-}
 
 main() {
     local action="${1:---menu}"
@@ -12843,12 +14080,19 @@ main() {
     dependencies || return 1
     case "$action" in
         --menu)
-            if require_install >/dev/null 2>&1 && ! cert_timer_ready; then
-                run_action sync_certificate_timer || warn '证书自动同步未能启用，请检查上方错误。'
+            if require_install >/dev/null 2>&1 && { legacy_cert_timer_present || ! cmp -s "$VOLTO_SOURCE" "$VOLTO_MANAGER"; }; then
+                # run_action 在锁内先升级管理脚本，防止旧版本再次创建定时器。
+                run_action remove_legacy_cert_timer || warn 'Volto 升级或旧定时器清理未完成，请检查上方错误。'
+                pause_menu
             fi
             main_menu;;
         --status) run_action show_status;; --show-surge) run_action show_surge;;
-        --check) run_action check_install;; --renew-cert) run_action renew_certificate;;
+        --check) run_action check_install;;
+        --renew-cert)
+            run_action renew_certificate || {
+                logger -t volto-manager '同步证书失败，请以 root 执行 volto-manager --renew-cert 排查。' 2>/dev/null || true
+                return 1
+            };;
     esac
 }
 
@@ -12963,7 +14207,7 @@ firewall_ensure_rule_present() {
 
 firewall_has_rules() {
     firewall_chain_exists "$1" "$2" "$3" || return 1
-    "$1" -t "$2" -S "$3" 2>/dev/null | grep -q '^-A '
+    "$1" -t "$2" -S "$3" 2>/dev/null | awk '/^-A / {found=1} END {exit !found}'
 }
 
 firewall_prepare_tools() {
@@ -13058,19 +14302,19 @@ firewall_save_rules() {
     }
 
     if firewall_family_supported iptables; then
-        command -v iptables-save >/dev/null 2>&1 && firewall_save_rule_file iptables-save "$FIREWALL_RULES_V4" || {
+        if ! command -v iptables-save >/dev/null 2>&1 || ! firewall_save_rule_file iptables-save "$FIREWALL_RULES_V4"; then
             echo -e "${RED}[!] 保存 IPv4 规则失败${PLAIN}"
             return 1
-        }
+        fi
     else
         rm -f "$FIREWALL_RULES_V4"
     fi
 
     if firewall_family_supported ip6tables; then
-        command -v ip6tables-save >/dev/null 2>&1 && firewall_save_rule_file ip6tables-save "$FIREWALL_RULES_V6" || {
+        if ! command -v ip6tables-save >/dev/null 2>&1 || ! firewall_save_rule_file ip6tables-save "$FIREWALL_RULES_V6"; then
             echo -e "${RED}[!] 保存 IPv6 规则失败${PLAIN}"
             return 1
-        }
+        fi
     else
         rm -f "$FIREWALL_RULES_V6"
     fi
@@ -13200,18 +14444,21 @@ firewall_port_spec_contains() {
     if [[ "$spec" =~ ^[0-9]+$ ]]; then
         (( port == spec ))
     elif [[ "$spec" =~ ^([0-9]+):([0-9]+)$ ]]; then
-        (( port >= ${BASH_REMATCH[1]} && port <= ${BASH_REMATCH[2]} ))
+        (( port >= BASH_REMATCH[1] && port <= BASH_REMATCH[2] ))
     else
         return 1
     fi
 }
 
 firewall_chain_allows_port() {
-    local cmd="$1" target_proto="$2" port="$3" line proto dport target
-
-    firewall_supports_table "$cmd" filter || return 0
-    firewall_rule_exists "$cmd" filter INPUT -j "$ZERO_FW_CHAIN" || return 0
-    firewall_chain_exists "$cmd" filter "$ZERO_FW_CHAIN" || return 0
+    local cmd="$1" target_proto="$2" port="$3" line proto dport target rules
+    # 0 为未拦截，1 为拦截，2 为无法判断。未挂接 Zero 链时不限制端口。
+    command -v "$cmd" >/dev/null 2>&1 || return 0
+    rules=$("$cmd" -w 3 -t filter -S INPUT 2>/dev/null) || return 2
+    [[ -n "$rules" ]] || return 2
+    [[ $'\n'"$rules"$'\n' == *$'\n'"-A INPUT -j $ZERO_FW_CHAIN"$'\n'* ]] || return 0
+    rules=$("$cmd" -w 3 -t filter -S "$ZERO_FW_CHAIN" 2>/dev/null) || return 2
+    [[ -n "$rules" ]] || return 2
 
     while IFS= read -r line; do
         [[ "$line" == "-A $ZERO_FW_CHAIN "* ]] || continue
@@ -13235,27 +14482,26 @@ firewall_chain_allows_port() {
             ACCEPT) return 0 ;;
             DROP|REJECT) return 1 ;;
         esac
-    done < <("$cmd" -t filter -S "$ZERO_FW_CHAIN" 2>/dev/null)
+    done <<< "$rules"
 
     return 0
 }
 
 firewall_blocks_port() {
-    local proto="$1" port="$2" cmd
+    local proto="$1" port="$2" cmd rc result=1
     for cmd in iptables ip6tables; do
-        firewall_supports_table "$cmd" filter || continue
-        firewall_rule_exists "$cmd" filter INPUT -j "$ZERO_FW_CHAIN" || continue
-        firewall_chain_allows_port "$cmd" "$proto" "$port" || return 0
+        rc=0
+        firewall_chain_allows_port "$cmd" "$proto" "$port" || rc=$?
+        (( rc == 1 )) && return 0
+        (( rc == 2 )) && result=2
     done
-    return 1
+    return "$result"
 }
 
 firewall_can_change_ssh_port() {
     local port="$1" cmd
     for cmd in iptables ip6tables; do
-        firewall_supports_table "$cmd" filter || continue
-        firewall_rule_exists "$cmd" filter INPUT -j "$ZERO_FW_CHAIN" || continue
-        firewall_chain_allows_port "$cmd" tcp "$port" || return 1
+        firewall_chain_allows_port "$cmd" tcp "$port" || return $?
     done
     return 0
 }
@@ -13602,7 +14848,7 @@ port_jump_set() {
     firewall_prepare_tools || { press_any_key_to_continue; return 1; }
 
     if [[ "$mode" != "overwrite" ]] && port_jump_has_managed_config; then
-        echo -e "${YELLOW}已检测到当前脚本管理的端口跳跃规则,请先使用“修改跳跃”或“删除跳跃”${PLAIN}"
+        echo -e "${YELLOW}已有端口跳跃规则，请选择「修改跳跃」或「删除跳跃」${PLAIN}"
         press_any_key_to_continue
         return 0
     fi
@@ -13694,6 +14940,8 @@ port_jump_set() {
     echo -e "${GREEN}端口跳跃规则已写入: ${user_interface} ${port_range} -> ${target_port}/udp${PLAIN}"
     if firewall_blocks_port udp "$target_port"; then
         echo -e "${YELLOW}[!] 提示: 当前 ZERO_INPUT 防火墙阻断了目标端口 UDP ${target_port}，跳跃流量到达本机后会被拦截，请在防火墙「1.放行端口」中放行 ${target_port}${PLAIN}"
+    elif (( $? == 2 )); then
+        echo -e "${YELLOW}无法读取防火墙，请确认 UDP ${target_port} 已放行${PLAIN}"
     fi
     port_jump_render_status
     press_any_key_to_continue
@@ -13887,6 +15135,7 @@ configure_firewall() {
         clear
         echo -e "${BLUE}===== iptables 防火墙管理 =====${PLAIN}"
         echo -e "${BLUE}SSH端口:  ${YELLOW}${current_ssh_port}${PLAIN}"
+        echo -e "${YELLOW}清空规则和仅放行 SSH 会立即生效${PLAIN}"
         if [[ "$has_iptables" != "true" || "$has_ip6tables" != "true" ]]; then
             if [[ "$has_iptables" == "true" ]]; then
                 echo -e "${YELLOW}当前仅支持 IPv4，规则将只写入 IPv4${PLAIN}"
@@ -13929,10 +15178,11 @@ main_menu() {
         echo -e "${GREEN}  12.${PLAIN}配置Mihomo"
         echo -e "${GREEN}  13.${PLAIN}配置SingBox"
         echo -e "${GREEN}  14.${PLAIN}配置FireWall"
-        echo -e "${GREEN}  15.${PLAIN}配置WireProxy"
-        echo -e "${GREEN}  16.${PLAIN}配置WarpStack"
+        echo -e "${GREEN}  15.${PLAIN}配置WhatsApp"
+        echo -e "${GREEN}  16.${PLAIN}配置WireProxy"
+        echo -e "${GREEN}  17.${PLAIN}配置WarpStack"
         echo -e "${GREEN}   0.${PLAIN}退出ByeBye"
-        choice=$(read_menu_choice "✦ Choice [0-16] ✦ : ") || break
+        choice=$(read_menu_choice "✦ Choice [0-17] ✦ : ") || break
         case "$choice" in
             1)  linux_update ;;
             2)  linux_clean ;;
@@ -13948,8 +15198,9 @@ main_menu() {
             12) ( umask 077; mihomo_menu ) ;;
             13) singbox_menu ;;
             14) configure_firewall ;;
-            15) run_subshell_menu wireproxy_menu "WireProxy" ;;
-            16) run_subshell_menu warpstack_menu "WarpStack" ;;
+            15) run_subshell_menu waapp_menu "WhatsApp" ;;
+            16) run_subshell_menu wireproxy_menu "WireProxy" ;;
+            17) run_subshell_menu warpstack_menu "WarpStack" ;;
             0)
                 clear
                 echo -e "${BLUE}「命运石之扉の选择,El Psy Kongroo」${PLAIN}"
