@@ -11922,7 +11922,7 @@ waapp_shared_cert() {
 
 waapp_select_tls() {
     local domain="$1"
-    zero_select_tls_cert "✦ WA-App 选择证书 ✦  $domain" "$ACME_CERT_PATH" dir-only || return 1
+    zero_select_tls_cert "✦ WhatsApp 选择证书 ✦  $domain" "$ACME_CERT_PATH" dir-only || return 1
     if ! command -v openssl >/dev/null 2>&1; then
         pkg_install --no-remove openssl || return 1
     fi
@@ -11981,7 +11981,7 @@ EOF
 
 waapp_dependencies() {
     local package
-    zero_ensure_systemd_and_pkgs WA-App curl:curl openssl:openssl ca-certificates:update-ca-certificates \
+    zero_ensure_systemd_and_pkgs WhatsApp curl:curl openssl:openssl ca-certificates:update-ca-certificates \
         iproute2:ss sqlite3:sqlite3 || return 1
     waapp_check_ports "${1:-443}" || return 1
     if ! command -v docker >/dev/null 2>&1; then
@@ -12216,7 +12216,7 @@ matches_wa_cert() {
 }
 matches_wa_cert "$1" "$2" || exit 0
 exec 9>/run/zero-wa-app.lock || exit 1
-flock -w 180 9 || { echo 'WA-App 重载超时' >&2; exit 1; }
+flock -w 180 9 || { echo 'WhatsApp 重载超时' >&2; exit 1; }
 waapp_managed && matches_wa_cert "$1" "$2" || exit 0
 # Docker 仅保留 socket 时，不唤醒已停止的引擎。
 if systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet docker.service; then exit 0; fi
@@ -12424,7 +12424,7 @@ waapp_install() (
         echo -e "${RED}$WAAPP_DIR 已存在，未覆盖${PLAIN}"
         return 1
     fi
-    echo -e "${BLUE}✦ WA-App 安装服务 ✦${PLAIN}"
+    echo -e "${BLUE}✦ WhatsApp 安装服务 ✦${PLAIN}"
     domain=$(waapp_prompt_domain) || return 1
     waapp_select_tls "$domain" || return 1
     port=$(waapp_prompt_https_port) || return 1
@@ -12448,7 +12448,7 @@ waapp_install() (
         return 1
     fi
     stage=""
-    echo -e "${YELLOW}正在启动 WA-App...${PLAIN}"
+    echo -e "${YELLOW}正在启动 WhatsApp...${PLAIN}"
     if ! waapp_up; then
         echo -e "${RED}启动失败，配置已保留。请查看日志${PLAIN}"
         return 1
@@ -12651,7 +12651,7 @@ waapp_manage_cert() {
     local domain cert option answer
     domain=$(waapp_setting WA_DOMAIN) && cert=$(waapp_setting WA_TLS_CERT) || return 1
     if waapp_shared_cert; then
-        echo -e "${BLUE}✦ WA-App 证书管理 ✦${PLAIN}"
+        echo -e "${BLUE}✦ WhatsApp 证书管理 ✦${PLAIN}"
         printf '%s域名  %s%s\n%s证书  %s%s\n' "$BLUE" "$PLAIN" "$domain" "$BLUE" "$PLAIN" "${cert##*/}"
         openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed "s/^notAfter=/${BLUE}到期  ${PLAIN}/"
         waapp_show_cert_sync
@@ -12755,7 +12755,7 @@ waapp_action() (
     exec 8>/run/zero-wa-app.lock.menu || return 1
     flock -n 8 || { echo -e "${YELLOW}操作进行中，请稍后重试${PLAIN}"; return 1; }
     if [[ "$action" != install ]] && ! waapp_managed; then
-        echo -e "${RED}未找到 WA-App，请先安装${PLAIN}"
+        echo -e "${RED}未找到 WhatsApp，请先安装${PLAIN}"
         return 1
     fi
     case "$action" in
@@ -12785,7 +12785,7 @@ waapp_action() (
         stop)
             waapp_compose stop || return 1
             waapp_remove_legacy_timer || echo -e "${YELLOW}请检查旧定时器是否已停用${PLAIN}"
-            echo -e "${GREEN}WA-App 已停止${PLAIN}"
+            echo -e "${GREEN}WhatsApp 已停止${PLAIN}"
             ;;
         restart) waapp_compose restart && waapp_up && waapp_check_https 6 ;;
         logs) waapp_compose logs --tail 80 --timestamps ;;
@@ -12800,13 +12800,13 @@ waapp_manage_service() {
     local option
     local -a actions=("" status login domain password start stop restart logs backup cert port)
     if ! waapp_managed; then
-        echo -e "${RED}未找到 WA-App，请先安装${PLAIN}"
+        echo -e "${RED}未找到 WhatsApp，请先安装${PLAIN}"
         pause_enter_and_clear
         return
     fi
     while true; do
         clear
-        echo -e "${BLUE}✦ WA-App 服务管理 ✦${PLAIN}"
+        echo -e "${BLUE}✦ WhatsApp 服务管理 ✦${PLAIN}"
         zero_menu_items 返回上级 查看状态 登录信息 修改域名 重置密码 \
             启动服务 停止服务 重启服务 查看日志 备份数据 证书管理 修改端口
         option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
@@ -12831,7 +12831,7 @@ waapp_menu() {
     fi
     while true; do
         clear
-        echo -e "${BLUE}✦ WA-App_Ver.1.6.1 ✦${PLAIN}"
+        echo -e "${BLUE}✦ WhatsApp_Ver.1.6.1 ✦${PLAIN}"
         zero_menu_items 返回主页 安装服务 管理服务 更新内核 删除服务
         option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
         case "$option" in
