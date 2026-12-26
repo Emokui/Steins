@@ -3193,7 +3193,7 @@ tz_apply() {
 }
 
 change_timezone() {
-    local choice input_code zone_tab tz_idx sel_tz manual_tz detected_tz sys_tz pause_after i
+    local choice input_code zone_tab tz_idx sel_tz manual_tz detected_tz sys_tz pause_after i count width
     local -a lines=()
 
     if ! command -v timedatectl >/dev/null 2>&1; then
@@ -3254,10 +3254,12 @@ change_timezone() {
                     fi
 
                     echo -e "${BLUE}=== [$input_code] 可选时区 ===${PLAIN}"
+                    count=${#lines[@]} width=1
+                    if (( count > 10 )); then width=${#count}; fi
                     for i in "${!lines[@]}"; do
-                        echo -e "  ${GREEN}$((i+1)).${PLAIN} ${lines[$i]}"
+                        printf '  %s%0*d.%s %s\n' "$GREEN" "$width" "$((i+1))" "$PLAIN" "${lines[$i]}"
                     done
-                    echo -e "  ${YELLOW}0.${PLAIN} 返回上级"
+                    printf '  %s%*d.%s 返回上级\n' "$YELLOW" "$width" 0 "$PLAIN"
                     echo -e "${BLUE}==========================${PLAIN}"
 
                     tz_idx=$(read_menu_choice "请选择编号: ") || return 1
@@ -6129,6 +6131,7 @@ ACME_HOME="$ROOT_HOME/.acme.sh"
 ACME_BIN="$ACME_HOME/acme.sh"
 ACME_CERT_PATH="/etc/cert"
 WAAPP_ACME_HELPER="/usr/local/sbin/zero-wa-app-cert-reload"
+SUBSTORE_ACME_HELPER="/usr/local/sbin/zero-substore-cert-reload"
 ACME_PORT80_OPEN_HOOK="/usr/local/bin/zero-acme-port80-open"
 ACME_PORT80_CLOSE_HOOK="/usr/local/bin/zero-acme-port80-close"
 ACME_CF_API="https://api.cloudflare.com/client/v4"
@@ -6335,7 +6338,9 @@ acme_display_cert_list() {
     printf "${GREEN}%-4s${PLAIN} | ${GREEN}%-40s${PLAIN} | ${GREEN}%-15s${PLAIN}\n" "序号" "域名" "计划续期"
     echo -e "${BLUE}------------------------------------------------------------------${PLAIN}"
 
-    local index=1 line
+    local index=1 line number count width=1
+    count=$(awk 'length {n++} END {print n+0}' <<< "$cert_list")
+    if (( count > 10 )); then width=${#count}; fi
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
 
@@ -6346,10 +6351,11 @@ acme_display_cert_list() {
         expire_time="${expire_time%$'\r'}"
         [[ -n "$expire_time" ]] || expire_time="-"
 
+        printf -v number '%0*d' "$width" "$index"
         if [[ "$main_domain" == \** ]]; then
-            printf "${YELLOW}%-4s${PLAIN} | ${YELLOW}%-40s${PLAIN} | %-15s\n" "$index" "$main_domain" "$expire_time"
+            printf "${YELLOW}%-4s${PLAIN} | ${YELLOW}%-40s${PLAIN} | %-15s\n" "$number" "$main_domain" "$expire_time"
         else
-            printf "${GREEN}%-4s${PLAIN} | ${GREEN}%-40s${PLAIN} | %-15s\n" "$index" "$main_domain" "$expire_time"
+            printf "${GREEN}%-4s${PLAIN} | ${GREEN}%-40s${PLAIN} | %-15s\n" "$number" "$main_domain" "$expire_time"
         fi
         ((index++))
     done <<< "$cert_list"
@@ -6713,11 +6719,16 @@ acme_zero_reload_cmd() {
     local esc_volto_mgr="${volto_mgr//$q/$sq}"
     local reload_cmd
     local esc_waapp="${WAAPP_ACME_HELPER//$q/$sq}"
+    local sub_helper="${SUBSTORE_ACME_HELPER:-/usr/local/sbin/zero-substore-cert-reload}"
+    local esc_sub="${sub_helper//$q/$sq}"
 
     reload_cmd="PATH=\"\${PATH:+\$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"; export PATH; chmod 600 '${esc_key}' && chmod 644 '${esc_crt}'; if command -v systemctl >/dev/null 2>&1; then if systemctl is-active --quiet mihomo 2>/dev/null && grep -Fq -e '${esc_key}' -e '${esc_crt}' '${esc_mihomo_cfg}' 2>/dev/null; then systemctl restart mihomo >/dev/null 2>&1 || true; fi; if systemctl is-active --quiet sing-box-zero.service 2>/dev/null && grep -Fq -e '${esc_key}' -e '${esc_crt}' '${esc_singbox_cfg}' 2>/dev/null; then systemctl reload-or-restart sing-box-zero.service >/dev/null 2>&1 || true; fi; fi; if [ -x '${esc_volto_mgr}' ]; then '${esc_volto_mgr}' --renew-cert >/dev/null 2>&1 || true; fi"
-    if [[ "${3:-}" != legacy ]]; then
-        # 旧证书仅重新登记回调时，不重启共享同一张证书的其他服务。
+    if [[ "${3:-}" == waapp ]]; then
+        # 保留旧命令用于逐字识别，绝不覆盖自定义回调。
         reload_cmd="if [ \"\${ZERO_ACME_REGISTER_ONLY:-0}\" != 1 ]; then ${reload_cmd}; if [ -x '${esc_waapp}' ]; then '${esc_waapp}' '${esc_crt}' '${esc_key}'; fi; fi"
+    elif [[ "${3:-}" != legacy ]]; then
+        # 一项重载失败仍要通知另一项，只在最后汇总失败状态。
+        reload_cmd="if [ \"\${ZERO_ACME_REGISTER_ONLY:-0}\" != 1 ]; then ${reload_cmd}; zero_rc=0; if [ -x '${esc_waapp}' ]; then '${esc_waapp}' '${esc_crt}' '${esc_key}' || zero_rc=1; fi; if [ -x '${esc_sub}' ]; then '${esc_sub}' '${esc_crt}' '${esc_key}' || zero_rc=1; fi; [ \"\$zero_rc\" = 0 ]; fi"
     fi
     printf '%s\n' "$reload_cmd"
 }
@@ -7052,18 +7063,21 @@ ZERO_SELECTED_CERT=""
 ZERO_SELECTED_KEY=""
 
 zero_menu_items() {
-    local back="$1" item i=1
+    local back="$1" item i=1 count width=1
     shift
+    count=$#
+    # 只补齐显示编号，返回项仍为 0，输入由 read_menu_choice 统一处理。
+    if (( count > 10 )); then width=${#count}; fi
     for item in "$@"; do
-        printf '%s  %d.%s%s\n' "$GREEN" "$i" "$PLAIN" "$item"
+        printf '%s  %0*d.%s%s\n' "$GREEN" "$width" "$i" "$PLAIN" "$item"
         ((i+=1))
     done
-    printf '%s  0.%s%s\n' "$GREEN" "$PLAIN" "$back"
+    printf '%s  %*d.%s%s\n' "$GREEN" "$width" 0 "$PLAIN" "$back"
 }
 
 zero_select_tls_cert() {
     local title="${1:-证书配置}" cert_dir="${2:-${ACME_CERT_PATH:-/etc/cert}}"
-    local custom_idx opt i cert_path key_path
+    local custom_idx opt i cert_path key_path digits width number
     local -a cert_files=()
 
     while true; do
@@ -7088,12 +7102,16 @@ zero_select_tls_cert() {
             if zero_any_path_exists "$cert_dir"/*.crt; then
                 mapfile -t cert_files < <(find "$cert_dir" -maxdepth 1 -type f -name '*.crt' | sort)
             fi
-            for ((i = 0; i < ${#cert_files[@]}; i++)); do
-                printf '%s  %2d.%s %s\n' "$GREEN" "$((i+1))" "$PLAIN" "${cert_files[$i]##*/}"
-            done
             custom_idx=$((${#cert_files[@]}+1))
+            digits=1
+            if (( custom_idx > 10 )); then digits=${#custom_idx}; fi
+            width=$((digits < 2 ? 2 : digits))
+            for ((i = 0; i < ${#cert_files[@]}; i++)); do
+                printf -v number '%0*d' "$digits" "$((i+1))"
+                printf '%s  %2s.%s %s\n' "$GREEN" "$number" "$PLAIN" "${cert_files[$i]##*/}"
+            done
             printf '%s  %2d.%s 自定义路径\n' "$GREEN" "$custom_idx" "$PLAIN"
-            printf '%s   0.%s 返回上级\n' "$YELLOW" "$PLAIN"
+            printf '%s  %*d.%s 返回上级\n' "$YELLOW" "$width" 0 "$PLAIN"
             opt=$(read_menu_choice "选择 [0-$custom_idx]: ") || return 1
         fi
 
@@ -11775,6 +11793,295 @@ warpstack_menu() {
     done
 }
 
+# ===================== Docker / Caddy / ACME =====================
+
+zero_tcp_port_busy() {
+    local port="$1"
+    zero_port_is_listening "$port" tcp && return 0
+    # Docker 只用 NAT 转发时，ss 可能没有对应的监听进程。
+    command -v docker >/dev/null 2>&1 || return 1
+    if systemctl is-active --quiet docker.socket 2>/dev/null &&
+        ! systemctl is-active --quiet docker.service 2>/dev/null; then return 1; fi
+    # 只匹配箭头左边的宿主机 TCP 端口，忽略未发布的容器端口和 UDP。
+    docker --context default ps --format '{{.Ports}}' 2>/dev/null |
+        awk -F ',[[:space:]]*' -v port="$port" '
+            { for (i=1; i<=NF; i++) {
+                if ($i !~ /->[0-9]+(-[0-9]+)?\/tcp$/) continue
+                host=$i
+                sub(/->.*/, "", host)
+                sub(/^.*:/, "", host)
+                n=split(host, bounds, "-")
+                if (port+0 >= bounds[1]+0 && port+0 <= bounds[n]+0) found=1
+            } }
+            END { exit !found }'
+}
+
+zero_prompt_web_port() {
+    local old="${1:-}" port default="${2:-${1:-443}}" protocol="${3:-HTTPS}"
+    while true; do
+        read -r -p "${BLUE}${protocol} 端口 [${default}] (0 取消): ${PLAIN}" port || return 1
+        port=$(trim_input "$port")
+        port="${port:-$default}"
+        [[ "$port" != 0 ]] || return 1
+        if ! zero_is_valid_port "$port"; then
+            echo -e "${RED}端口范围 1–65535${PLAIN}" >&2
+        elif [[ "$port" != "$old" ]] && zero_tcp_port_busy "$port"; then
+            echo -e "${YELLOW}TCP $port 已被占用，请重选${PLAIN}" >&2
+        else
+            printf '%s' "$port"
+            return 0
+        fi
+    done
+}
+
+zero_prompt_domain() {
+    local domain label
+    local -a labels
+    local hint="(回车取消)"
+    if [[ -n "${1:-}" ]]; then hint="[$1]"; fi
+    read -r -p "${BLUE}后台域名 $hint: ${PLAIN}" domain || return 1
+    domain=$(trim_input "$domain")
+    domain="${domain:-${1:-}}"
+    [[ -n "$domain" ]] || return 1
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    if ! acme_validate_domain "$domain" || (( ${#domain} > 253 )); then
+        echo -e "${RED}请只填域名，不含端口或路径${PLAIN}" >&2
+        return 1
+    fi
+    IFS=. read -r -a labels <<< "$domain"
+    for label in "${labels[@]}"; do
+        if (( ${#label} > 63 )); then
+            echo -e "${RED}域名每段最多 63 个字符${PLAIN}" >&2
+            return 1
+        fi
+    done
+    case "$domain" in
+        example.com|*.example.com|example.org|*.example.org|example.net|*.example.net|*.local|*.localhost|*.invalid|*.test|*.example)
+            echo -e "${RED}请使用真实公网域名${PLAIN}" >&2
+            return 1 ;;
+    esac
+    if ! getent ahosts "$domain" >/dev/null 2>&1; then
+        echo -e "${YELLOW}域名尚未解析，请检查 DNS${PLAIN}" >&2
+    fi
+    printf '%s\n' "$domain"
+}
+
+zero_check_cert() {
+    local domain="$1" crt="$2" key="$3" cert_pub key_pub path
+    for path in "$crt" "$key"; do
+        if [[ "$path" != /* || "$path" == *[[:cntrl:]]* || "$path" == *'$'* ||
+              "$path" == *'#'* || ! -s "$path" || ! -f "$path" || ! -r "$path" ]]; then
+            echo -e "${RED}证书或私钥不可读${PLAIN}"
+            return 1
+        fi
+    done
+    if ! openssl verify -partial_chain -trusted "$crt" -purpose sslserver -verify_hostname "$domain" "$crt" >/dev/null; then
+        echo -e "${RED}请检查证书域名、有效期和证书链${PLAIN}"
+        return 1
+    fi
+    if ! cert_pub=$(openssl x509 -in "$crt" -pubkey -noout 2>/dev/null) ||
+       ! key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) ||
+       [[ -z "$cert_pub" || "$cert_pub" != "$key_pub" ]]; then
+        echo -e "${RED}私钥不匹配或已加密${PLAIN}"
+        return 1
+    fi
+    return 0
+}
+
+zero_check_ports() {
+    local port="${1:-443}"
+    if zero_tcp_port_busy "$port"; then
+        echo -e "${RED}TCP $port 已被占用，安装取消${PLAIN}"
+        return 1
+    fi
+    return 0
+}
+
+zero_install_docker() (
+    local distro codename arch sources key tmp
+    umask 022
+    zero_load_os_release
+    distro="${ID:-}"
+    codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+    [[ "$distro" == ubuntu || "$distro" == debian ]] && [[ "$codename" =~ ^[a-z0-9-]+$ ]] || return 1
+    arch=$(dpkg --print-architecture) || return 1
+    sources=/etc/apt/sources.list.d/docker.sources
+    key=/etc/apt/keyrings/docker.asc
+    if ! grep -qsF "download.docker.com/linux/$distro" /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; then
+        if [[ -e "$sources" || -L "$sources" || -e "$key" || -L "$key" ]]; then
+            echo -e "${RED}Docker 源或密钥已存在，未覆盖${PLAIN}"
+            return 1
+        fi
+        tmp=$(mktemp -d) || return 1
+        trap 'rm -f -- "$tmp/key" "$tmp/sources"; rmdir -- "$tmp"' EXIT
+        curl -q -fsS --retry 2 --connect-timeout 10 --max-time 45 \
+            "https://download.docker.com/linux/$distro/dists/$codename/Release" -o /dev/null || return 1
+        curl -q -fsS --retry 2 --connect-timeout 10 --max-time 45 \
+            "https://download.docker.com/linux/$distro/gpg" -o "$tmp/key" || return 1
+        grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$tmp/key" || return 1
+        cat > "$tmp/sources" <<EOF || return 1
+Types: deb
+URIs: https://download.docker.com/linux/$distro
+Suites: $codename
+Components: stable
+Architectures: $arch
+Signed-By: $key
+EOF
+        install -d -m 0755 /etc/apt/keyrings &&
+            install -m 0644 "$tmp/key" "$key" &&
+            install -m 0644 "$tmp/sources" "$sources" || return 1
+    fi
+    pkg_install --no-remove --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin &&
+        systemctl enable --now docker
+)
+
+zero_prepare_docker() {
+    local port="$1" package
+    zero_check_ports "$port" || return 1
+    if ! command -v docker >/dev/null 2>&1; then
+        echo -e "${YELLOW}正在安装 Docker 和 Compose...${PLAIN}"
+        zero_install_docker || {
+            echo -e "${RED}Docker 安装失败，请检查软件源和网络${PLAIN}"
+            return 1
+        }
+    elif ! docker --context default compose version >/dev/null 2>&1; then
+        for package in docker-compose-plugin docker-compose-v2 docker-compose; do
+            if grep -Eq '^Version: ([0-9]+:)?[2-9][0-9]*\.' <<< "$(apt-cache show "$package" 2>/dev/null)"; then
+                pkg_install --no-remove --no-install-recommends "$package" || return 1
+                break
+            fi
+        done
+    fi
+    if ! grep -q -- '--wait-timeout' <<< "$(docker --context default compose up --help 2>/dev/null)"; then
+        echo -e "${RED}请升级 Docker Compose 插件${PLAIN}"
+        return 1
+    fi
+    docker --context default info >/dev/null 2>&1 || {
+        systemctl start docker && docker --context default info >/dev/null 2>&1
+    } || { echo -e "${RED}本机 Docker 启动失败${PLAIN}"; return 1; }
+    # 启动 Docker 后，其他容器可能已自动恢复端口映射。
+    zero_check_ports "$port"
+}
+
+zero_pull_digest() {
+    local image="$1" digest
+    docker --context default pull "$image" >&2 || return 1
+    digest=$(docker --context default image inspect --format '{{index .RepoDigests 0}}' "$image") || return 1
+    digest="${digest##*@}"
+    [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+
+# 只比较 PEM 证书块，忽略说明文字和不同的换行符。
+zero_chain_digest() (
+    set -o pipefail
+    awk '/^-----BEGIN CERTIFICATE-----/ {block=1}
+         block {line=$0; gsub(/[[:space:]]/,"",line); printf "%s",line}
+         /^-----END CERTIFICATE-----/ && block {block=0; count++}
+         END {if (!count || block) exit 1}' | sha256sum | cut -d' ' -f1
+)
+
+zero_served_digest() {
+    local port="$2"
+    timeout 6 openssl s_client -connect "127.0.0.1:$port" -servername "$1" -showcerts </dev/null 2>/dev/null |
+        zero_chain_digest
+}
+
+# 共用续期流程，只操作调用方的 Compose 项目。
+zero_sync_caddy() {
+    local mode="$1" domain="$2" crt="$3" key="$4" port="$5" compose="$6" tls="$7"
+    local expected id live mounted file_hashes i
+    id=$("$compose" ps --status running -q caddy) || return 1
+    if [[ -z "$id" ]]; then
+        [[ "$mode" == auto ]] && return 0
+        echo "Caddy 未运行，请先启动服务。"
+        return 1
+    fi
+    expected=$(zero_chain_digest < "$crt") || { echo "无法读取证书链，保留当前配置。"; return 1; }
+    live=$(zero_served_digest "$domain" "$port") || live=""
+    if [[ "$mode" == auto && "$expected" == "$live" ]]; then return 0; fi
+
+    # 先确认证书与私钥匹配，避免错误的密钥中断现有 TLS。
+    file_hashes=$(sha256sum < "$crt" && sha256sum < "$key") || return 1
+    zero_check_cert "$domain" "$crt" "$key" || return 1
+    mounted=$(docker --context default exec "$id" sh -c \
+        'sha256sum < "$1/fullchain.pem" && sha256sum < "$1/privkey.pem"' sh "$tls") || return 1
+    if [[ "$(awk '{print $1}' <<< "$file_hashes")" == "$(awk '{print $1}' <<< "$mounted")" ]]; then
+        docker --context default exec "$id" caddy reload --force \
+            --config /etc/caddy/Caddyfile --adapter caddyfile || return 1
+    else
+        # 原子替换或软链接切换会让单文件挂载继续指向旧文件。先用新挂载校验，再仅重建 Caddy。
+        "$compose" run --rm --no-deps -T --pull never caddy caddy validate \
+            --config /etc/caddy/Caddyfile --adapter caddyfile || return 1
+        [[ "$("$compose" ps --status running -q caddy)" == "$id" ]] || return 1
+        [[ "$(sha256sum < "$crt" && sha256sum < "$key")" == "$file_hashes" ]] || return 1
+        "$compose" up -d --wait --wait-timeout 60 --no-deps --no-build --pull never --force-recreate caddy || return 1
+    fi
+    for ((i=0; i<8; i++)); do
+        if live=$(zero_served_digest "$domain" "$port") && [[ "$live" == "$expected" ]]; then
+            echo "证书已重载  $domain"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "证书链不符，请检查 Caddy 日志" >&2
+    return 1
+}
+
+# 按实际保存的证书文件名定位签发记录，泛域名证书的主域名可能与后台域名不同。
+zero_acme_state() {
+    local crt="$1" key="$2" domain info line cmd="" deployed_crt="" deployed_key="" extra=""
+    local current old previous
+    domain="${crt##*/}"
+    domain="${domain%.crt}"
+    if [[ "$crt" != "$ACME_CERT_PATH/$domain.crt" || "$key" != "$ACME_CERT_PATH/$domain.key" ||
+          ! -f "$ACME_BIN" ]] || ! acme_validate_domain "$domain"; then
+        printf 'external'
+        return
+    fi
+    info=$(acme_exec --info -d "$domain" --ecc 2>/dev/null) || { printf 'external'; return; }
+    while IFS= read -r line; do
+        case "$line" in
+            Le_RealFullChainPath=*) deployed_crt="${line#*=}" ;;
+            Le_RealKeyPath=*) deployed_key="${line#*=}" ;;
+            Le_ReloadCmd=*) cmd="${line#*=}" ;;
+            Le_RealCertPath=|Le_RealCACertPath=|Le_RealCertPath=no|Le_RealCACertPath=no) ;;
+            Le_RealCertPath=*|Le_RealCACertPath=*) extra=1 ;;
+        esac
+    done <<< "$info"
+    if [[ "$crt" != "$deployed_crt" || "$key" != "$deployed_key" ]]; then
+        printf 'external'
+        return
+    fi
+    current=$(acme_zero_reload_cmd "$crt" "$key") || return 1
+    old=$(acme_zero_reload_cmd "$crt" "$key" legacy) || return 1
+    previous=$(acme_zero_reload_cmd "$crt" "$key" waapp) || return 1
+    if [[ "$cmd" == "$current" ]]; then
+        printf 'ready'
+    elif [[ -z "$extra" && ( "$cmd" == "$old" || "$cmd" == "$previous" ) ]]; then
+        printf 'legacy'
+    else
+        printf 'custom'
+    fi
+}
+
+zero_register_acme() {
+    local crt="$1" key="$2" domain source cmd state
+    domain="${crt##*/}"
+    domain="${domain%.crt}"
+    source="$ACME_HOME/${domain}_ecc"
+    # --install-cert 会重新写出文件，仅在与原签发副本完全一致时登记回调。
+    if [[ -L "$crt" || -L "$key" || "$crt" -ef "$source/fullchain.cer" || "$key" -ef "$source/$domain.key" ]] ||
+       ! cmp -s "$source/fullchain.cer" "$crt" || ! cmp -s "$source/$domain.key" "$key"; then
+        echo -e "${YELLOW}与 ACME 副本不符，未覆盖。请检查主菜单 10${PLAIN}"
+        return 1
+    fi
+    cmd=$(acme_zero_reload_cmd "$crt" "$key") || return 1
+    ZERO_ACME_REGISTER_ONLY=1 acme_exec --install-cert -d "$domain" --key-file "$key" \
+        --fullchain-file "$crt" --reloadcmd "$cmd" --ecc >/dev/null || return 1
+    state=$(zero_acme_state "$crt" "$key") && [[ "$state" == ready ]]
+}
+
 # ============================ WA-App ============================
 
 WAAPP_DIR="/opt/wa-app"
@@ -11813,45 +12120,6 @@ waapp_url() {
     fi
 }
 
-waapp_tcp_port_busy() {
-    local port="$1"
-    zero_port_is_listening "$port" tcp && return 0
-    # Docker 只用 NAT 转发时，ss 可能没有对应的监听进程。
-    command -v docker >/dev/null 2>&1 || return 1
-    if systemctl is-active --quiet docker.socket 2>/dev/null &&
-        ! systemctl is-active --quiet docker.service 2>/dev/null; then return 1; fi
-    # 只匹配箭头左边的宿主机 TCP 端口，忽略未发布的容器端口和 UDP。
-    docker --context default ps --format '{{.Ports}}' 2>/dev/null |
-        awk -F ',[[:space:]]*' -v port="$port" '
-            { for (i=1; i<=NF; i++) {
-                if ($i !~ /->[0-9]+(-[0-9]+)?\/tcp$/) continue
-                host=$i
-                sub(/->.*/, "", host)
-                sub(/^.*:/, "", host)
-                n=split(host, bounds, "-")
-                if (port+0 >= bounds[1]+0 && port+0 <= bounds[n]+0) found=1
-            } }
-            END { exit !found }'
-}
-
-waapp_prompt_https_port() {
-    local old="${1:-}" port default="${1:-443}"
-    while true; do
-        read -r -p "${BLUE}HTTPS 端口 [${default}] (0 取消): ${PLAIN}" port || return 1
-        port=$(trim_input "$port")
-        port="${port:-$default}"
-        [[ "$port" != 0 ]] || return 1
-        if ! zero_is_valid_port "$port"; then
-            echo -e "${RED}端口范围 1–65535${PLAIN}" >&2
-        elif [[ "$port" != "$old" ]] && waapp_tcp_port_busy "$port"; then
-            echo -e "${YELLOW}TCP $port 已被占用，请重选${PLAIN}" >&2
-        else
-            printf '%s' "$port"
-            return 0
-        fi
-    done
-}
-
 waapp_compose() {
     docker --context default compose -p "$WAAPP_PROJECT" \
         --env-file "${WAAPP_ENV_FILE:-$WAAPP_DIR/.env}" -f "$WAAPP_DIR/compose.yaml" "$@"
@@ -11861,57 +12129,6 @@ waapp_compose() {
 waapp_lock_service() {
     exec 9>/run/zero-wa-app.lock || return 1
     flock -w 10 9 || { echo -e "${YELLOW}服务忙，请稍后重试${PLAIN}"; return 1; }
-}
-
-waapp_prompt_domain() {
-    local domain label
-    local -a labels
-    read -r -p "${BLUE}后台域名 (回车取消): ${PLAIN}" domain || return 1
-    domain=$(trim_input "$domain")
-    [[ -n "$domain" ]] || return 1
-    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
-    if ! acme_validate_domain "$domain" || (( ${#domain} > 253 )); then
-        echo -e "${RED}请只填域名，不含端口或路径${PLAIN}" >&2
-        return 1
-    fi
-    IFS=. read -r -a labels <<< "$domain"
-    for label in "${labels[@]}"; do
-        if (( ${#label} > 63 )); then
-            echo -e "${RED}域名每段最多 63 个字符${PLAIN}" >&2
-            return 1
-        fi
-    done
-    case "$domain" in
-        example.com|*.example.com|example.org|*.example.org|example.net|*.example.net|*.local|*.localhost|*.invalid|*.test|*.example)
-            echo -e "${RED}请使用真实公网域名${PLAIN}" >&2
-            return 1 ;;
-    esac
-    if ! getent ahosts "$domain" >/dev/null 2>&1; then
-        echo -e "${YELLOW}域名尚未解析，请检查 DNS${PLAIN}" >&2
-    fi
-    printf '%s\n' "$domain"
-}
-
-waapp_check_cert() {
-    local domain="$1" crt="$2" key="$3" cert_pub key_pub path
-    for path in "$crt" "$key"; do
-        if [[ "$path" != /* || "$path" == *[[:cntrl:]]* || "$path" == *'$'* ||
-              "$path" == *'#'* || ! -s "$path" || ! -f "$path" || ! -r "$path" ]]; then
-            echo -e "${RED}证书或私钥不可读${PLAIN}"
-            return 1
-        fi
-    done
-    if ! openssl verify -partial_chain -trusted "$crt" -purpose sslserver -verify_hostname "$domain" "$crt" >/dev/null; then
-        echo -e "${RED}请检查证书域名、有效期和证书链${PLAIN}"
-        return 1
-    fi
-    if ! cert_pub=$(openssl x509 -in "$crt" -pubkey -noout 2>/dev/null) ||
-       ! key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) ||
-       [[ -z "$cert_pub" || "$cert_pub" != "$key_pub" ]]; then
-        echo -e "${RED}私钥不匹配或已加密${PLAIN}"
-        return 1
-    fi
-    return 0
 }
 
 waapp_shared_cert() {
@@ -11926,87 +12143,16 @@ waapp_select_tls() {
     if ! command -v openssl >/dev/null 2>&1; then
         pkg_install --no-remove openssl || return 1
     fi
-    waapp_check_cert "$domain" "$ZERO_SELECTED_CERT" "$ZERO_SELECTED_KEY" || return 1
+    zero_check_cert "$domain" "$ZERO_SELECTED_CERT" "$ZERO_SELECTED_KEY" || return 1
     WAAPP_CERT="$ZERO_SELECTED_CERT"
     WAAPP_KEY="$ZERO_SELECTED_KEY"
     printf '%s证书  %s%s\n' "$BLUE" "$PLAIN" "${WAAPP_CERT##*/}"
 }
 
-waapp_check_ports() {
-    local port="${1:-443}"
-    if waapp_tcp_port_busy "$port"; then
-        echo -e "${RED}TCP $port 已被占用，安装取消${PLAIN}"
-        return 1
-    fi
-    return 0
-}
-
-waapp_install_docker() (
-    local distro codename arch sources key tmp
-    umask 022
-    zero_load_os_release
-    distro="${ID:-}"
-    codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
-    [[ "$distro" == ubuntu || "$distro" == debian ]] && [[ "$codename" =~ ^[a-z0-9-]+$ ]] || return 1
-    arch=$(dpkg --print-architecture) || return 1
-    sources=/etc/apt/sources.list.d/docker.sources
-    key=/etc/apt/keyrings/docker.asc
-    if ! grep -qsF "download.docker.com/linux/$distro" /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; then
-        if [[ -e "$sources" || -L "$sources" || -e "$key" || -L "$key" ]]; then
-            echo -e "${RED}Docker 源或密钥已存在，未覆盖${PLAIN}"
-            return 1
-        fi
-        tmp=$(mktemp -d) || return 1
-        trap 'rm -f -- "$tmp/key" "$tmp/sources"; rmdir -- "$tmp"' EXIT
-        curl -q -fsS --retry 2 --connect-timeout 10 --max-time 45 \
-            "https://download.docker.com/linux/$distro/dists/$codename/Release" -o /dev/null || return 1
-        curl -q -fsS --retry 2 --connect-timeout 10 --max-time 45 \
-            "https://download.docker.com/linux/$distro/gpg" -o "$tmp/key" || return 1
-        grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$tmp/key" || return 1
-        cat > "$tmp/sources" <<EOF || return 1
-Types: deb
-URIs: https://download.docker.com/linux/$distro
-Suites: $codename
-Components: stable
-Architectures: $arch
-Signed-By: $key
-EOF
-        install -d -m 0755 /etc/apt/keyrings &&
-            install -m 0644 "$tmp/key" "$key" &&
-            install -m 0644 "$tmp/sources" "$sources" || return 1
-    fi
-    pkg_install --no-remove --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin &&
-        systemctl enable --now docker
-)
-
 waapp_dependencies() {
-    local package
     zero_ensure_systemd_and_pkgs WhatsApp curl:curl openssl:openssl ca-certificates:update-ca-certificates \
         iproute2:ss sqlite3:sqlite3 || return 1
-    waapp_check_ports "${1:-443}" || return 1
-    if ! command -v docker >/dev/null 2>&1; then
-        echo -e "${YELLOW}正在安装 Docker 和 Compose...${PLAIN}"
-        waapp_install_docker || {
-            echo -e "${RED}Docker 安装失败，请检查软件源和网络${PLAIN}"
-            return 1
-        }
-    elif ! docker --context default compose version >/dev/null 2>&1; then
-        for package in docker-compose-plugin docker-compose-v2 docker-compose; do
-            if grep -Eq '^Version: ([0-9]+:)?[2-9][0-9]*\.' <<< "$(apt-cache show "$package" 2>/dev/null)"; then
-                pkg_install --no-remove --no-install-recommends "$package" || return 1
-                break
-            fi
-        done
-    fi
-    if ! grep -q -- '--wait-timeout' <<< "$(docker --context default compose up --help 2>/dev/null)"; then
-        echo -e "${RED}请升级 Docker Compose 插件${PLAIN}"
-        return 1
-    fi
-    docker --context default info >/dev/null 2>&1 || {
-        systemctl start docker && docker --context default info >/dev/null 2>&1
-    } || { echo -e "${RED}本机 Docker 启动失败${PLAIN}"; return 1; }
-    # 启动 Docker 后，其他容器可能已自动恢复端口映射。
-    waapp_check_ports "${1:-443}"
+    zero_prepare_docker "${1:-443}"
 }
 
 waapp_write_config() {
@@ -12134,62 +12280,12 @@ EOF
 EOF
 }
 
-# 只比较 PEM 证书块，忽略说明文字和不同的换行符。
-waapp_chain_digest() (
-    set -o pipefail
-    awk '/^-----BEGIN CERTIFICATE-----/ {block=1}
-         block {line=$0; gsub(/[[:space:]]/,"",line); printf "%s",line}
-         /^-----END CERTIFICATE-----/ && block {block=0; count++}
-         END {if (!count || block) exit 1}' | sha256sum | cut -d' ' -f1
-)
-
-waapp_served_digest() {
-    local port
-    port=$(waapp_https_port) || return 1
-    timeout 6 openssl s_client -connect "127.0.0.1:$port" -servername "$1" -showcerts </dev/null 2>/dev/null |
-        waapp_chain_digest
-}
-
 waapp_sync_cert() {
-    local mode="${1:-auto}" domain crt key expected id live mounted file_hashes i
+    local domain crt key port
     crt=$(waapp_setting WA_TLS_CERT) || return 1
     [[ -n "$crt" ]] || return 0
-    id=$(waapp_compose ps --status running -q caddy) || return 1
-    if [[ -z "$id" ]]; then
-        [[ "$mode" == auto ]] && return 0
-        echo "Caddy 未运行，请先启动服务。"
-        return 1
-    fi
-    domain=$(waapp_setting WA_DOMAIN) && key=$(waapp_setting WA_TLS_KEY) || return 1
-    expected=$(waapp_chain_digest < "$crt") || { echo "无法读取证书链，保留当前配置。"; return 1; }
-    live=$(waapp_served_digest "$domain") || live=""
-    if [[ "$mode" == auto && "$expected" == "$live" ]]; then return 0; fi
-
-    # 先确认证书与私钥匹配，避免错误的密钥中断现有 TLS。
-    file_hashes=$(sha256sum < "$crt" && sha256sum < "$key") || return 1
-    waapp_check_cert "$domain" "$crt" "$key" || return 1
-    mounted=$(docker --context default exec "$id" sh -c \
-        'sha256sum < /etc/wa-tls/fullchain.pem && sha256sum < /etc/wa-tls/privkey.pem') || return 1
-    if [[ "$(awk '{print $1}' <<< "$file_hashes")" == "$(awk '{print $1}' <<< "$mounted")" ]]; then
-        docker --context default exec "$id" caddy reload --force \
-            --config /etc/caddy/Caddyfile --adapter caddyfile || return 1
-    else
-        # 原子替换或软链接切换会让单文件挂载继续指向旧文件。先用新挂载校验，再仅重建 Caddy。
-        waapp_compose run --rm --no-deps -T --pull never caddy caddy validate \
-            --config /etc/caddy/Caddyfile --adapter caddyfile || return 1
-        [[ "$(waapp_compose ps --status running -q caddy)" == "$id" ]] || return 1
-        [[ "$(sha256sum < "$crt" && sha256sum < "$key")" == "$file_hashes" ]] || return 1
-        waapp_compose up -d --wait --wait-timeout 60 --no-deps --no-build --pull never --force-recreate caddy || return 1
-    fi
-    for ((i=0; i<8; i++)); do
-        if live=$(waapp_served_digest "$domain") && [[ "$live" == "$expected" ]]; then
-            echo "证书已重载  $domain"
-            return 0
-        fi
-        sleep 1
-    done
-    echo "证书链不符，请检查 Caddy 日志" >&2
-    return 1
+    domain=$(waapp_setting WA_DOMAIN) && key=$(waapp_setting WA_TLS_KEY) && port=$(waapp_https_port) || return 1
+    zero_sync_caddy "${1:-auto}" "$domain" "$crt" "$key" "$port" waapp_compose /etc/wa-tls
 }
 
 waapp_emit_cert_sync() {
@@ -12206,8 +12302,8 @@ unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFI
 unset WA_DOMAIN WA_SERVICE_TOKEN WA_APP_AUTH_PASSWORD WA_APP_DIGEST WA_ADD_DIGEST WA_CADDY_DIGEST WA_TLS_CERT WA_TLS_KEY
 EOF
     printf 'WAAPP_DIR=%q\nWAAPP_PROJECT=%q\n' "$WAAPP_DIR" "$WAAPP_PROJECT"
-    declare -f zero_is_valid_port waapp_managed waapp_setting waapp_https_port waapp_compose waapp_check_cert \
-        waapp_chain_digest waapp_served_digest waapp_sync_cert || return 1
+    declare -f zero_is_valid_port waapp_managed waapp_setting waapp_https_port waapp_compose zero_check_cert \
+        zero_chain_digest zero_served_digest zero_sync_caddy waapp_sync_cert || return 1
     cat <<'EOF'
 [[ $# == 2 ]] || exit 2
 waapp_managed || exit 0
@@ -12278,59 +12374,6 @@ waapp_hook_file() (
         mv -f -- "$tmp" "$helper"
 )
 
-# 按实际保存的证书文件名定位签发记录，泛域名证书的主域名可能与后台域名不同。
-waapp_acme_state() {
-    local crt="$1" key="$2" domain info line cmd="" deployed_crt="" deployed_key="" extra=""
-    local current old
-    domain="${crt##*/}"
-    domain="${domain%.crt}"
-    if [[ "$crt" != "$ACME_CERT_PATH/$domain.crt" || "$key" != "$ACME_CERT_PATH/$domain.key" ||
-          ! -f "$ACME_BIN" ]] || ! acme_validate_domain "$domain"; then
-        printf 'external'
-        return
-    fi
-    info=$(acme_exec --info -d "$domain" --ecc 2>/dev/null) || { printf 'external'; return; }
-    while IFS= read -r line; do
-        case "$line" in
-            Le_RealFullChainPath=*) deployed_crt="${line#*=}" ;;
-            Le_RealKeyPath=*) deployed_key="${line#*=}" ;;
-            Le_ReloadCmd=*) cmd="${line#*=}" ;;
-            Le_RealCertPath=|Le_RealCACertPath=|Le_RealCertPath=no|Le_RealCACertPath=no) ;;
-            Le_RealCertPath=*|Le_RealCACertPath=*) extra=1 ;;
-        esac
-    done <<< "$info"
-    if [[ "$crt" != "$deployed_crt" || "$key" != "$deployed_key" ]]; then
-        printf 'external'
-        return
-    fi
-    current=$(acme_zero_reload_cmd "$crt" "$key") || return 1
-    old=$(acme_zero_reload_cmd "$crt" "$key" legacy) || return 1
-    if [[ "$cmd" == "$current" ]]; then
-        printf 'ready'
-    elif [[ -z "$extra" && "$cmd" == "$old" ]]; then
-        printf 'legacy'
-    else
-        printf 'custom'
-    fi
-}
-
-waapp_register_acme() {
-    local crt="$1" key="$2" domain source cmd state
-    domain="${crt##*/}"
-    domain="${domain%.crt}"
-    source="$ACME_HOME/${domain}_ecc"
-    # --install-cert 会重新写出文件，仅在与原签发副本完全一致时登记回调。
-    if [[ -L "$crt" || -L "$key" || "$crt" -ef "$source/fullchain.cer" || "$key" -ef "$source/$domain.key" ]] ||
-       ! cmp -s "$source/fullchain.cer" "$crt" || ! cmp -s "$source/$domain.key" "$key"; then
-        echo -e "${YELLOW}与 ACME 副本不符，未覆盖。请检查主菜单 10${PLAIN}"
-        return 1
-    fi
-    cmd=$(acme_zero_reload_cmd "$crt" "$key") || return 1
-    ZERO_ACME_REGISTER_ONLY=1 acme_exec --install-cert -d "$domain" --key-file "$key" \
-        --fullchain-file "$crt" --reloadcmd "$cmd" --ecc >/dev/null || return 1
-    state=$(waapp_acme_state "$crt" "$key") && [[ "$state" == ready ]]
-}
-
 waapp_setup_cert_hook() {
     local crt key state
     crt=$(waapp_setting WA_TLS_CERT) && key=$(waapp_setting WA_TLS_KEY) || return 1
@@ -12339,8 +12382,8 @@ waapp_setup_cert_hook() {
         return $?
     fi
     waapp_hook_file install || return 1
-    state=$(waapp_acme_state "$crt" "$key") || return 1
-    if [[ "$state" == legacy ]]; then waapp_register_acme "$crt" "$key" || return 1; fi
+    state=$(zero_acme_state "$crt" "$key") || return 1
+    if [[ "$state" == legacy ]]; then zero_register_acme "$crt" "$key" || return 1; fi
 }
 
 waapp_configure_cert_sync() {
@@ -12394,7 +12437,7 @@ waapp_check_https() {
     for ((i=1; i<=attempts; i++)); do
         if waapp_probe "$domain"; then
             # 旧证书仍在有效期内时，HTTPS 请求也会成功，需另行核对实际提供的证书链。
-            if ! expected=$(waapp_chain_digest < "$cert") || ! live=$(waapp_served_digest "$domain") ||
+            if ! expected=$(zero_chain_digest < "$cert") || ! live=$(zero_served_digest "$domain" "$port") ||
                 [[ "$live" != "$expected" ]]; then
                 echo -e "${YELLOW}证书链不符，请在「证书管理」重载${PLAIN}"
                 return 1
@@ -12425,9 +12468,9 @@ waapp_install() (
         return 1
     fi
     echo -e "${BLUE}✦ WhatsApp 安装服务 ✦${PLAIN}"
-    domain=$(waapp_prompt_domain) || return 1
+    domain=$(zero_prompt_domain) || return 1
     waapp_select_tls "$domain" || return 1
-    port=$(waapp_prompt_https_port) || return 1
+    port=$(zero_prompt_web_port) || return 1
     echo -e "${YELLOW}请放行 TCP ${port}，缺少 Docker 时自动安装${PLAIN}"
     read -r -p "${BLUE}部署 $(waapp_url "$domain" "$port")? [y/N]: ${PLAIN}" answer || return 1
     [[ "$answer" =~ ^[Yy]$ ]] || return 0
@@ -12612,7 +12655,7 @@ waapp_apply_settings() (
         fi
         # 同一证书且 Caddy 已停，按确认提示正常启动。
     fi
-    if [[ -n "$new_port" ]] && waapp_tcp_port_busy "$new_port"; then
+    if [[ -n "$new_port" ]] && zero_tcp_port_busy "$new_port"; then
         echo -e "${RED}TCP $new_port 已被占用，未修改${PLAIN}"
         return 1
     fi
@@ -12630,7 +12673,7 @@ waapp_apply_settings() (
 waapp_show_cert_sync() {
     local crt key state
     crt=$(waapp_setting WA_TLS_CERT) && key=$(waapp_setting WA_TLS_KEY) || return 1
-    state=$(waapp_acme_state "$crt" "$key") || return 1
+    state=$(zero_acme_state "$crt" "$key") || return 1
     case "$state" in
         ready)
             if [[ -x "$WAAPP_ACME_HELPER" ]] && grep -Fxq '# Managed by Zero.sh WA-App' "$WAAPP_ACME_HELPER"; then
@@ -12674,7 +12717,7 @@ waapp_manage_cert() {
 
 waapp_change_domain() {
     local domain answer port
-    domain=$(waapp_prompt_domain) || return 1
+    domain=$(zero_prompt_domain) || return 1
     [[ "$domain" != "$(waapp_setting WA_DOMAIN)" ]] || return 0
     waapp_select_tls "$domain" || return 1
     port=$(waapp_https_port) || return 1
@@ -12687,7 +12730,7 @@ waapp_change_port() {
     local current port domain answer
     current=$(waapp_https_port) && domain=$(waapp_setting WA_DOMAIN) || return 1
     echo -e "${BLUE}当前地址${PLAIN} $(waapp_url "$domain" "$current")"
-    port=$(waapp_prompt_https_port "$current") || return 1
+    port=$(zero_prompt_web_port "$current") || return 1
     [[ "$port" != "$current" ]] || return 0
     echo -e "${YELLOW}请放行 TCP $port · 切换时短暂断开${PLAIN}"
     read -r -p "${BLUE}切换到 $(waapp_url "$domain" "$port")? [y/N]: ${PLAIN}" answer || return 1
@@ -12703,23 +12746,14 @@ waapp_reset_password() {
     waapp_apply_settings "WA_APP_AUTH_PASSWORD=$password"
 }
 
-waapp_pull_digest() {
-    local image="$1" digest
-    docker --context default pull "$image" >&2 || return 1
-    digest=$(docker --context default image inspect --format '{{index .RepoDigests 0}}' "$image") || return 1
-    digest="${digest##*@}"
-    [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
-    printf '%s\n' "$digest"
-}
-
 waapp_update() {
     local answer app add caddy app_rev add_rev
     local format='{{index .Config.Labels "org.opencontainers.image.revision"}}'
     read -r -p "${BLUE}备份并更新镜像? 服务会重启 [y/N]: ${PLAIN}" answer || return 1
     [[ "$answer" =~ ^[Yy]$ ]] || return 0
-    if ! app=$(waapp_pull_digest "$WAAPP_REGISTRY/wa-app-service:latest") ||
-       ! add=$(waapp_pull_digest "$WAAPP_REGISTRY/wa-account-add-service:latest") ||
-       ! caddy=$(waapp_pull_digest caddy:2-alpine); then
+    if ! app=$(zero_pull_digest "$WAAPP_REGISTRY/wa-app-service:latest") ||
+       ! add=$(zero_pull_digest "$WAAPP_REGISTRY/wa-account-add-service:latest") ||
+       ! caddy=$(zero_pull_digest caddy:2-alpine); then
         echo -e "${RED}获取镜像失败，原配置未改动${PLAIN}"
         return 1
     fi
@@ -12764,7 +12798,7 @@ waapp_action() (
     case "$action" in
         start|restart|port|password|update)
             waapp_shared_cert || { echo -e "${YELLOW}请先到「证书管理」选证书${PLAIN}"; return 1; }
-            waapp_check_cert "$(waapp_setting WA_DOMAIN)" "$(waapp_setting WA_TLS_CERT)" "$(waapp_setting WA_TLS_KEY)" || return 1
+            zero_check_cert "$(waapp_setting WA_DOMAIN)" "$(waapp_setting WA_TLS_CERT)" "$(waapp_setting WA_TLS_KEY)" || return 1
             ;;
     esac
     case "$action" in
@@ -12845,6 +12879,685 @@ waapp_menu() {
     done
 }
 
+# ============================ SubStore ============================
+
+SUBSTORE_DIR="/root/substore"
+SUBSTORE_BACKUPS="/var/backups/zero-substore"
+SUBSTORE_LOCK="/run/zero-substore.lock"
+
+substore_url() {
+    local protocol=http suffix=":$SUB_PORT"
+    if [[ "$SUB_MODE" == https ]]; then
+        protocol=https
+        if [[ "$SUB_PORT" == 443 ]]; then suffix=""; fi
+    elif [[ "$SUB_PORT" == 80 ]]; then
+        suffix=""
+    fi
+    printf '%s://%s%s' "$protocol" "$SUB_HOST" "$suffix"
+}
+
+substore_info() {
+    local url
+    url=$(substore_url) || return 1
+    printf '%s面板  %s%s%s\n' "$BLUE" "$GREEN" "$url" "$PLAIN"
+    printf '%s后端  %s%s/%s%s\n' "$BLUE" "$GREEN" "$url" "$SUB_SECRET" "$PLAIN"
+    echo -e "${YELLOW}后端地址含密钥，请勿分享${PLAIN}"
+}
+
+substore_valid() {
+    zero_is_valid_port "$SUB_PORT" && [[ "$SUB_SECRET" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,255}$ ]] || return 1
+    if [[ "$SUB_LEGACY" == 1 ]]; then
+        [[ "$SUB_MODE" != https && -z "$SUB_IMAGE$SUB_CADDY$SUB_CERT" ]] || return 1
+    else
+        [[ "$SUB_IMAGE" =~ ^sha256:[a-f0-9]{64}$ && "$SUB_UPLOAD" =~ ^[01]$ ]] || return 1
+    fi
+    case "$SUB_MODE" in
+        https)
+            acme_validate_domain "$SUB_HOST" && [[ "$SUB_CADDY" =~ ^sha256:[a-f0-9]{64}$ &&
+                "${SUB_CERT%/*}" == "$ACME_CERT_PATH" && "$SUB_CERT" == *.crt &&
+                "$SUB_CERT" != *[[:cntrl:]]* && "$SUB_CERT" != *'$'* && "$SUB_CERT" != *'#'* ]] ;;
+        local) [[ "$SUB_HOST" == 127.0.0.1 && -z "$SUB_CERT$SUB_CADDY" ]] ;;
+        public) dns_is_valid_ipv4 "$SUB_HOST" && [[ "$SUB_HOST" != 127.* && -z "$SUB_CERT$SUB_CADDY" ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+substore_settings() {
+    printf 'PORT=%s\nSECRET=%s\nIP=%s\n' "$SUB_PORT" "$SUB_SECRET" "$SUB_HOST" || return 1
+    if [[ "$SUB_LEGACY" == 0 ]]; then
+        printf 'MODE=%s\nCERT=%s\nIMAGE=%s\nCADDY=%s\nUPLOAD=%s\n' \
+            "$SUB_MODE" "$SUB_CERT" "$SUB_IMAGE" "$SUB_CADDY" "$SUB_UPLOAD"
+    fi
+}
+
+substore_caddyfile() {
+    cat <<'EOF'
+{
+    auto_https off
+    servers {
+        protocols h1 h2
+    }
+}
+{$SUBSTORE_DOMAIN} {
+    tls /etc/substore-tls/fullchain.pem /etc/substore-tls/privkey.pem
+    header Referrer-Policy no-referrer
+    header X-Robots-Tag "noindex, nofollow"
+    reverse_proxy sub-store:3001
+}
+EOF
+}
+
+substore_manifest() {
+    local mapping="$SUB_PORT:3001" origin key
+    [[ "$SUB_MODE" != local ]] || mapping="127.0.0.1:$mapping"
+    # 1.2 有两份配置，必须与原模板完全吻合才可接管。
+    if [[ "$SUB_LEGACY" == 1 ]]; then
+        cat <<EOF
+name: sub-store-app
+services:
+  sub-store:
+    image: xream/sub-store
+    container_name: sub-store
+    restart: always
+    environment:
+      - SUB_STORE_BACKEND_UPLOAD_CRON=55 23 * * *
+      - SUB_STORE_FRONTEND_BACKEND_PATH=/$SUB_SECRET
+    ports:
+      - "$mapping"
+    volumes:
+      - $SUBSTORE_DIR/data:/opt/app/data
+EOF
+        return $?
+    fi
+    origin=$(substore_url) || return 1
+    [[ "$SUB_MODE" != local ]] || origin="$origin,http://localhost:$SUB_PORT"
+    { cat <<EOF
+# Managed by Zero.sh SubStore
+services:
+  sub-store:
+    image: xream/sub-store@$SUB_IMAGE
+    container_name: sub-store
+    restart: unless-stopped
+    logging:
+      driver: local
+    volumes:
+      - ./data:/opt/app/data
+    environment:
+      SUB_STORE_FRONTEND_BACKEND_PATH: "/$SUB_SECRET"
+      SUB_STORE_CORS_ALLOWED_ORIGINS: "$origin"
+EOF
+    } || return 1
+    if [[ "$SUB_UPLOAD" == 1 ]]; then
+        echo '      SUB_STORE_BACKEND_UPLOAD_CRON: "55 23 * * *"' || return 1
+    fi
+    if [[ "$SUB_MODE" != https ]]; then
+        printf '    ports:\n      - "%s"\n' "$mapping" || return 1
+        return 0
+    fi
+    key="${SUB_CERT%.crt}.key"
+    cat <<EOF
+  caddy:
+    image: caddy@$SUB_CADDY
+    restart: unless-stopped
+    logging:
+      driver: local
+    depends_on: [sub-store]
+    environment:
+      SUBSTORE_DOMAIN: "$SUB_HOST"
+    ports:
+      - "$SUB_PORT:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: '${SUB_CERT//\'/\'\'}'
+        target: /etc/substore-tls/fullchain.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: '${key//\'/\'\'}'
+        target: /etc/substore-tls/privkey.pem
+        read_only: true
+        bind:
+          create_host_path: false
+EOF
+}
+
+# 不执行 info.txt，不接受重复字段、手改的 Compose 或指向其他项目的链接。
+substore_load() {
+    local file line
+    SUB_MODE="" SUB_HOST="" SUB_SECRET="" SUB_PORT="" SUB_CERT="" SUB_CADDY="" SUB_IMAGE=""
+    SUB_LEGACY=0 SUB_UPLOAD=1
+    [[ -d "$SUBSTORE_DIR" && -O "$SUBSTORE_DIR" && ! -L "$SUBSTORE_DIR" &&
+        -d "$SUBSTORE_DIR/data" && ! -L "$SUBSTORE_DIR/data" ]] || return 1
+    for file in "$SUBSTORE_DIR/info.txt" "$SUBSTORE_DIR/docker-compose.yml"; do
+        [[ -f "$file" && -O "$file" && ! -L "$file" ]] || return 1
+    done
+    while IFS= read -r line; do
+        case "$line" in
+            PORT=*) SUB_PORT="${line#*=}" ;;
+            SECRET=*) SUB_SECRET="${line#*=}" ;;
+            IP=*) SUB_HOST="${line#*=}" ;;
+            MODE=*) SUB_MODE="${line#*=}" ;;
+            CERT=*) SUB_CERT="${line#*=}" ;;
+            IMAGE=*) SUB_IMAGE="${line#*=}" ;;
+            CADDY=*) SUB_CADDY="${line#*=}" ;;
+            UPLOAD=*) SUB_UPLOAD="${line#*=}" ;;
+            *) return 1 ;;
+        esac
+    done < "$SUBSTORE_DIR/info.txt"
+    if [[ -z "$SUB_MODE" ]]; then
+        SUB_LEGACY=1
+        if [[ "$SUB_HOST" == 127.0.0.1 ]]; then SUB_MODE=local; else SUB_MODE=public; fi
+    fi
+    substore_valid && cmp -s "$SUBSTORE_DIR/info.txt" <(substore_settings) &&
+        cmp -s "$SUBSTORE_DIR/docker-compose.yml" <(substore_manifest) || return 1
+    file="$SUBSTORE_DIR/Caddyfile"
+    if [[ "$SUB_MODE" == https || -e "$file" || -L "$file" ]]; then
+        [[ -f "$file" && -O "$file" && ! -L "$file" ]] && cmp -s "$file" <(substore_caddyfile) || return 1
+    fi
+}
+
+substore_compose() {
+    docker --context default compose --env-file /dev/null -p sub-store -f "$SUBSTORE_DIR/docker-compose.yml" "$@"
+}
+
+# 防止与其他目录的同名容器、项目混用。
+substore_owns_project() {
+    local ids named id label
+    ids=$(docker --context default ps -aq --filter label=com.docker.compose.project=sub-store) || return 1
+    named=$(docker --context default ps -aq --filter 'name=^/sub-store$') || return 1
+    if [[ "${1:-}" == install && -n "$ids$named" ]]; then return 1; fi
+    for id in $ids $named; do
+        label=$(docker --context default inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$id") || return 1
+        case "$label" in
+            "sub-store|$SUBSTORE_DIR/docker-compose.yml|sub-store"|"sub-store|$SUBSTORE_DIR/docker-compose.yml|caddy") ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+substore_sync() {
+    zero_sync_caddy "$1" "$SUB_HOST" "$SUB_CERT" "${SUB_CERT%.crt}.key" "$SUB_PORT" substore_compose /etc/substore-tls
+}
+
+substore_emit_hook() {
+    cat <<'EOF'
+#!/bin/bash
+# Managed by Zero.sh SubStore
+set -u
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RED='' PLAIN=''
+unset DOCKER_CONTEXT DOCKER_HOST COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
+EOF
+    printf 'SUBSTORE_DIR=%q\nSUBSTORE_LOCK=%q\nACME_CERT_PATH=%q\n' "$SUBSTORE_DIR" "$SUBSTORE_LOCK" "$ACME_CERT_PATH"
+    declare -f zero_is_valid_port acme_validate_domain dns_is_valid_ipv4 zero_check_cert zero_chain_digest \
+        zero_served_digest zero_sync_caddy substore_url substore_valid substore_settings substore_manifest \
+        substore_caddyfile substore_load substore_compose substore_sync substore_owns_project || return 1
+    cat <<'EOF'
+[[ $# == 2 ]] || exit 2
+matches_cert() {
+    substore_load && [[ "$SUB_MODE" == https && "$1" -ef "$SUB_CERT" && "$2" -ef "${SUB_CERT%.crt}.key" ]]
+}
+matches_cert "$@" || exit 0
+exec 9>"$SUBSTORE_LOCK" || exit 1
+flock -w 180 9 || { echo 'SubStore 重载超时' >&2; exit 1; }
+matches_cert "$@" || exit 0
+if systemctl is-active --quiet docker.socket && ! systemctl is-active --quiet docker.service; then exit 0; fi
+substore_owns_project && substore_sync auto
+EOF
+}
+
+substore_hook() (
+    local file="$SUBSTORE_ACME_HELPER" tmp state key="${SUB_CERT%.crt}.key"
+    if [[ -L "$file" ]] || { [[ -e "$file" ]] && { [[ ! -f "$file" || ! -O "$file" ]] || ! grep -Fxq '# Managed by Zero.sh SubStore' "$file"; }; }; then
+        echo -e "${RED}保留非本脚本管理的 $file${PLAIN}"
+        return 1
+    fi
+    if [[ "$SUB_MODE" != https || "${1:-}" == remove ]]; then
+        [[ ! -f "$file" ]] || rm -f -- "$file"
+        return $?
+    fi
+    ( umask 022; mkdir -p -- "${file%/*}" ) || return 1
+    tmp=$(mktemp "$file.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    substore_emit_hook > "$tmp" && bash -n "$tmp" && chmod 0700 "$tmp" && mv -f -- "$tmp" "$file" || return 1
+    state=$(zero_acme_state "$SUB_CERT" "$key") || return 1
+    case "$state" in
+        ready) return 0 ;;
+        legacy) zero_register_acme "$SUB_CERT" "$key" ;;
+        *) echo -e "${YELLOW}外部证书或自定义钩子，续期后请手动重载${PLAIN}" ;;
+    esac
+)
+
+# 仅移除旧脚本生成的整行，不改其他 cron 任务（含 ACME）。
+substore_cron() (
+    local tmp job answer
+    command -v crontab >/dev/null 2>&1 || return 0
+    job="0 * * * * cd $SUBSTORE_DIR && docker stop sub-store && docker rm sub-store && docker compose -f $SUBSTORE_DIR/docker-compose.yml -p sub-store pull sub-store && docker compose -f $SUBSTORE_DIR/docker-compose.yml -p sub-store up -d"
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    if ! LC_ALL=C crontab -l > "$tmp/before" 2>"$tmp/error"; then
+        if grep -q '^no crontab for ' "$tmp/error"; then return 0; fi
+        echo -e "${RED}无法检查旧更新任务，请检查 crontab${PLAIN}"
+        return 1
+    fi
+    if ! grep -Fxq "$job" "$tmp/before"; then return 0; fi
+    read -r -p "${YELLOW}停用旧版每小时更新，改为手动更新? [y/N]: ${PLAIN}" answer || return 1
+    if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}旧任务仍会重建容器，未改动服务${PLAIN}"
+        return 1
+    fi
+    awk -v job="$job" '$0!=job' "$tmp/before" > "$tmp/after" || return 1
+    if ! LC_ALL=C crontab -l > "$tmp/check" || ! cmp -s "$tmp/check" "$tmp/before" || ! crontab "$tmp/after"; then
+        echo -e "${RED}任务表已变动或写入失败，请重试${PLAIN}"
+        return 1
+    fi
+    echo -e "${GREEN}已停用旧版更新任务${PLAIN}"
+)
+
+substore_backup() (
+    local dest
+    local -a files=(docker-compose.yml info.txt data)
+    [[ ! -f "$SUBSTORE_DIR/Caddyfile" ]] || files+=(Caddyfile)
+    [[ ! -L "$SUBSTORE_BACKUPS" ]] && mkdir -p -- "$SUBSTORE_BACKUPS" && chmod 0700 "$SUBSTORE_BACKUPS" || return 1
+    dest=$(mktemp -d "$SUBSTORE_BACKUPS/$(date +%Y%m%d-%H%M%S).XXXXXXXX") || return 1
+    if ! tar -C "$SUBSTORE_DIR" -czf "$dest/substore.tar.gz" "${files[@]}"; then
+        echo -e "${RED}备份未完成，请检查 $dest${PLAIN}"
+        return 1
+    fi
+    printf '%s备份  %s%s/substore.tar.gz\n' "$BLUE" "$PLAIN" "$dest"
+)
+
+# 输入和拉取镜像期间只占用菜单锁，给正常的 ACME 重载留出时间。
+substore_lock_service() {
+    exec 9>"$SUBSTORE_LOCK" || return 1
+    flock -w 10 9 || { echo -e "${YELLOW}服务忙，请稍后重试${PLAIN}"; return 1; }
+}
+
+substore_check() {
+    local url expected live i
+    local -a args=(-q -fsS --noproxy '*' --connect-timeout 2 --max-time 4 -o /dev/null)
+    if [[ "$SUB_MODE" == https ]]; then
+        url=$(substore_url) || return 1
+        args+=(--resolve "$SUB_HOST:$SUB_PORT:127.0.0.1" --cacert "$SUB_CERT")
+        expected=$(zero_chain_digest < "$SUB_CERT") || return 1
+    else
+        url="http://127.0.0.1:$SUB_PORT"
+    fi
+    for ((i=1; i<=${1:-1}; i++)); do
+        if curl "${args[@]}" "$url/" 2>/dev/null; then
+            if [[ "$SUB_MODE" != https ]] ||
+               { live=$(zero_served_digest "$SUB_HOST" "$SUB_PORT") && [[ "$live" == "$expected" ]]; }; then
+                echo -e "${GREEN}面板可访问${PLAIN}"
+                return 0
+            fi
+        fi
+        if (( i < ${1:-1} )); then sleep 1; fi
+    done
+    echo -e "${RED}面板或证书检查失败，请查看日志${PLAIN}"
+    return 1
+}
+
+substore_check_tls() {
+    [[ "$SUB_MODE" != https ]] || zero_check_cert "$SUB_HOST" "$SUB_CERT" "${SUB_CERT%.crt}.key"
+}
+
+substore_up() {
+    substore_check_tls && substore_compose config --quiet &&
+        substore_compose up -d --wait --wait-timeout 90 --remove-orphans || return 1
+    substore_check 15
+}
+
+substore_setup_hook() {
+    substore_hook || echo -e "${YELLOW}请在「证书管理」检查续期钩子${PLAIN}"
+}
+
+substore_write() {
+    local dir="$1"
+    substore_valid && substore_settings > "$dir/info.txt" && substore_manifest > "$dir/docker-compose.yml" || return 1
+    if [[ "$SUB_MODE" == https ]]; then substore_caddyfile > "$dir/Caddyfile" || return 1; fi
+    SUBSTORE_DIR="$dir" substore_compose config --quiet
+}
+
+substore_save_new() (
+    local stage
+    stage=$(mktemp -d "$SUBSTORE_DIR.new.XXXXXXXX") || return 1
+    trap 'if [[ -d "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
+    mkdir "$stage/data" && substore_write "$stage" &&
+        mv -Tn -- "$stage" "$SUBSTORE_DIR" && [[ ! -e "$stage" ]]
+)
+
+# 配置替换失败时，恢复之前的文件以及各服务的启停状态，不回写用户数据。
+substore_restore() {
+    local old="$1" running="$2" present="$3" service failed=0
+    local -a resume=() stopped=()
+    if [[ "$4" == 1 ]]; then substore_compose down || failed=1; fi
+    cp -p "$old/info.txt" "$old/docker-compose.yml" "$SUBSTORE_DIR/" || return 1
+    if [[ -f "$old/Caddyfile" ]]; then
+        cp -p "$old/Caddyfile" "$SUBSTORE_DIR/" || return 1
+    else
+        rm -f -- "$SUBSTORE_DIR/Caddyfile" || return 1
+    fi
+    (( failed == 0 )) || return 1
+    [[ "$4" == 1 && -n "$present" ]] || return 0
+    for service in sub-store caddy; do
+        if grep -Fxq "$service" <<< "$running"; then resume+=("$service")
+        elif grep -Fxq "$service" <<< "$present"; then stopped+=("$service")
+        fi
+    done
+    if (( ${#stopped[@]} )); then substore_compose up --no-start --no-deps "${stopped[@]}" || return 1; fi
+    if (( ${#resume[@]} )); then substore_compose up -d --no-deps --wait --wait-timeout 90 "${resume[@]}" || return 1; fi
+}
+
+substore_apply() (
+    local tmp running present file rollback=0 deployed=0
+    substore_check_tls && substore_lock_service && substore_owns_project || return 1
+    running="" present=""
+    if [[ "${1:-}" != migrate ]]; then
+        running=$(substore_compose ps --status running --services) && present=$(substore_compose ps -a --services) || return 1
+    fi
+    tmp=$(mktemp -d "$SUBSTORE_DIR/.change.XXXXXXXX") || return 1
+    # shellcheck disable=SC2329
+    substore_finish() {
+        trap - EXIT
+        trap '' INT TERM HUP
+        if (( rollback )); then
+            if ! substore_restore "$tmp/old" "$running" "$present" "$deployed"; then
+                echo -e "${RED}恢复未完成，原配置在 $tmp/old${PLAIN}"
+                exit 1
+            fi
+            echo -e "${YELLOW}已恢复原配置${PLAIN}"
+        fi
+        rm -rf -- "$tmp"
+    }
+    trap 'substore_finish' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    mkdir "$tmp/old" "$tmp/new" && substore_write "$tmp/new" || return 1
+    for file in info.txt docker-compose.yml Caddyfile; do
+        if [[ -f "$SUBSTORE_DIR/$file" ]]; then cp -p "$SUBSTORE_DIR/$file" "$tmp/old/" || return 1; fi
+    done
+    rollback=1
+    for file in info.txt docker-compose.yml Caddyfile; do
+        if [[ -f "$tmp/new/$file" ]]; then mv -f "$tmp/new/$file" "$SUBSTORE_DIR/" || return 1; fi
+    done
+    substore_load || return 1
+    if [[ "${1:-}" == migrate ]]; then rollback=0; return 0; fi
+    deployed=1
+    substore_up || return 1
+    rollback=0
+    substore_setup_hook
+)
+
+# 读取旧容器实际使用的镜像，迁移不主动更新内核。
+substore_migrate() (
+    local id digest answer
+    [[ "$SUB_LEGACY" == 1 ]] || return 0
+    read -r -p "${BLUE}备份并迁移旧配置，保留数据和密钥? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 1
+    id=$(docker --context default inspect -f '{{.Image}}' sub-store 2>/dev/null) || id=xream/sub-store:latest
+    digest=$(docker --context default image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$id" |
+        awk -F@ '$1=="xream/sub-store" || $1=="docker.io/xream/sub-store" { print $2; exit }')
+    if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        read -r -p "${YELLOW}原镜像不可用，拉取最新镜像? [y/N]: ${PLAIN}" answer || return 1
+        [[ "$answer" =~ ^[Yy]$ ]] && digest=$(zero_pull_digest xream/sub-store:latest) || return 1
+    fi
+    substore_backup || return 1
+    SUB_IMAGE="$digest" SUB_LEGACY=0
+    chmod 0700 "$SUBSTORE_DIR" && substore_apply migrate || return 1
+    echo -e "${GREEN}配置已迁移，容器状态未变${PLAIN}"
+)
+
+substore_select_cert() {
+    zero_select_tls_cert "✦ SubStore 选择证书 ✦  $SUB_HOST" "$ACME_CERT_PATH" dir-only || return 1
+    command -v openssl >/dev/null 2>&1 || pkg_install --no-remove openssl || return 1
+    zero_check_cert "$SUB_HOST" "$ZERO_SELECTED_CERT" "$ZERO_SELECTED_KEY" || return 1
+    SUB_CERT="$ZERO_SELECTED_CERT"
+}
+
+substore_access() {
+    local old_mode="$SUB_MODE" old_port="$SUB_PORT" default=1 port=3001 protocol=HTTP choice ip
+    case "$old_mode" in local) default=2 ;; public) default=3 ;; esac
+    echo -e "${BLUE}✦ SubStore 访问方式 ✦${PLAIN}"
+    zero_menu_items 返回上级 域名HTTPS 本机HTTP 公网HTTP
+    choice=$(read_menu_choice "访问方式 [$default]: ") || return 1
+    case "${choice:-$default}" in
+        1)
+            SUB_MODE=https protocol=HTTPS port=443
+            if [[ "$old_mode" == https ]]; then
+                SUB_HOST=$(zero_prompt_domain "$SUB_HOST") || return 1
+            else
+                SUB_HOST=$(zero_prompt_domain) || return 1
+            fi
+            if [[ -z "$SUB_CERT" ]] || ! substore_check_tls; then substore_select_cert || return 1; fi
+            ;;
+        2) SUB_MODE=local SUB_HOST=127.0.0.1 SUB_CERT="" SUB_CADDY="" ;;
+        3)
+            echo -e "${RED}公网 HTTP 会明文传输密钥${PLAIN}"
+            SUB_MODE=public SUB_CERT="" SUB_CADDY=""
+            ip=""
+            if [[ "$old_mode" == public ]]; then
+                read -r -p "${BLUE}公网 IPv4 [$SUB_HOST]: ${PLAIN}" ip || return 1
+                ip="${ip:-$SUB_HOST}"
+            else
+                read -r -p "${BLUE}公网 IPv4 [自动检测]: ${PLAIN}" ip || return 1
+                if [[ -z "$ip" ]]; then
+                    ip=$(curl -q -4fsS --max-time 6 https://api.ipify.org) || ip=""
+                fi
+            fi
+            if ! dns_is_valid_ipv4 "$ip" || [[ "$ip" == 127.* ]]; then
+                echo -e "${RED}请填写有效公网 IPv4${PLAIN}"
+                return 1
+            fi
+            SUB_HOST="$ip"
+            ;;
+        0) return 1 ;;
+        *) show_invalid_option; return 1 ;;
+    esac
+    if [[ "$old_mode" == "$SUB_MODE" ]]; then port="$old_port"; fi
+    SUB_PORT=$(zero_prompt_web_port "$old_port" "$port" "$protocol") || return 1
+}
+
+substore_install() {
+    local answer
+    if [[ -e "$SUBSTORE_DIR" || -L "$SUBSTORE_DIR" ]]; then
+        echo -e "${YELLOW}$SUBSTORE_DIR 已存在，未覆盖。已有配置请进「管理服务」${PLAIN}"
+        return 1
+    fi
+    SUB_MODE="" SUB_HOST="" SUB_CERT="" SUB_PORT="" SUB_CADDY="" SUB_UPLOAD=0 SUB_LEGACY=0
+    echo -e "${BLUE}✦ SubStore 安装服务 ✦${PLAIN}"
+    substore_access || return 1
+    read -r -p "${BLUE}部署 $(substore_url)? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    substore_cron || return 1
+    zero_ensure_systemd_and_pkgs SubStore curl:curl openssl:openssl ca-certificates:update-ca-certificates \
+        iproute2:ss util-linux:flock tar:tar || return 1
+    zero_prepare_docker "$SUB_PORT" || return 1
+    substore_owns_project install || { echo -e "${RED}同名容器或项目已存在，未覆盖${PLAIN}"; return 1; }
+    SUB_SECRET=$(openssl rand -hex 16) && [[ ${#SUB_SECRET} == 32 ]] || return 1
+    SUB_IMAGE=$(zero_pull_digest xream/sub-store:latest) || return 1
+    if [[ "$SUB_MODE" == https ]]; then SUB_CADDY=$(zero_pull_digest caddy:2-alpine) || return 1; fi
+    substore_lock_service && substore_owns_project install || return 1
+    substore_save_new || { echo -e "${RED}写入配置失败${PLAIN}"; return 1; }
+    if ! substore_up; then
+        echo -e "${RED}启动失败，配置已保留，请到「管理服务」查看日志${PLAIN}"
+        return 1
+    fi
+    substore_setup_hook
+    echo -e "${GREEN}部署完成，地址见「管理服务 → 登录信息」${PLAIN}"
+}
+
+substore_edit() {
+    local answer value="" old
+    old=$(substore_settings) || return 1
+    case "$1" in
+        access) substore_access || return 1 ;;
+        port)
+            local protocol=HTTP
+            [[ "$SUB_MODE" != https ]] || protocol=HTTPS
+            SUB_PORT=$(zero_prompt_web_port "$SUB_PORT" "$SUB_PORT" "$protocol") || return 1 ;;
+        secret)
+            read -rs -p "${BLUE}新密钥 [回车随机，0 取消]: ${PLAIN}" value || return 1
+            echo
+            [[ "$value" != 0 ]] || return 0
+            if [[ -z "$value" ]]; then value=$(openssl rand -hex 16) || return 1; fi
+            if [[ ! "$value" =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
+                echo -e "${RED}请用 16–128 位字母、数字、下划线或短横线${PLAIN}"
+                return 1
+            fi
+            SUB_SECRET="$value"
+            echo -e "${YELLOW}旧后端地址将失效${PLAIN}" ;;
+        cert) substore_select_cert || return 1 ;;
+        *) return 1 ;;
+    esac
+    if [[ "$old" == "$(substore_settings)" ]]; then
+        if [[ "$1" == cert ]]; then substore_lock_service && substore_sync force; return $?; fi
+        echo -e "${GREEN}配置未变${PLAIN}"
+        return 0
+    fi
+    read -r -p "${BLUE}应用并启动 $(substore_url)? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    if [[ "$SUB_MODE" == https && -z "$SUB_CADDY" ]]; then
+        SUB_CADDY=$(zero_pull_digest caddy:2-alpine) || return 1
+    fi
+    substore_apply && echo -e "${GREEN}已更新，地址见「登录信息」${PLAIN}"
+}
+
+substore_cert_menu() {
+    local option state
+    [[ "$SUB_MODE" == https ]] || { echo -e "${YELLOW}请先在「访问方式」选择 HTTPS${PLAIN}"; return 1; }
+    state=$(zero_acme_state "$SUB_CERT" "${SUB_CERT%.crt}.key") || return 1
+    echo -e "${BLUE}✦ SubStore 证书管理 ✦${PLAIN}"
+    printf '域名  %s\n证书  %s\n' "$SUB_HOST" "${SUB_CERT##*/}"
+    if [[ "$state" == ready && -x "$SUBSTORE_ACME_HELPER" ]] && grep -Fxq '# Managed by Zero.sh SubStore' "$SUBSTORE_ACME_HELPER"; then
+        echo -e "${GREEN}续期后自动重载${PLAIN}"
+    elif [[ "$state" == external || "$state" == custom ]]; then
+        echo -e "${YELLOW}外部证书或自定义钩子，需手动重载${PLAIN}"
+    else
+        echo -e "${YELLOW}请修复续期钩子${PLAIN}"
+    fi
+    zero_menu_items 返回上级 更换证书 重载证书 修复钩子
+    option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+    case "$option" in
+        1) substore_edit cert ;;
+        2) substore_lock_service && substore_sync force && substore_check ;;
+        3) substore_lock_service && substore_check_tls && substore_hook && substore_sync auto ;;
+        0) return 0 ;;
+        *) show_invalid_option ;;
+    esac
+}
+
+substore_update() {
+    local answer image caddy=""
+    read -r -p "${BLUE}备份并更新镜像，有更新时启动服务? [y/N]: ${PLAIN}" answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    image=$(zero_pull_digest xream/sub-store:latest) || return 1
+    if [[ "$SUB_MODE" == https ]]; then caddy=$(zero_pull_digest caddy:2-alpine) || return 1; fi
+    if [[ "$image" == "$SUB_IMAGE" && "$caddy" == "$SUB_CADDY" ]]; then
+        echo -e "${GREEN}镜像已是最新${PLAIN}"
+        return 0
+    fi
+    substore_backup || return 1
+    SUB_IMAGE="$image" SUB_CADDY="$caddy"
+    substore_apply
+}
+
+substore_action() (
+    local action="$1" answer
+    clear
+    exec 8>"$SUBSTORE_LOCK.menu" || return 1
+    flock -n 8 || { echo -e "${YELLOW}操作进行中，请稍后重试${PLAIN}"; return 1; }
+    if [[ "$action" == install ]]; then substore_install; return $?; fi
+    substore_load || { echo -e "${RED}未安装或配置有改动，请检查 $SUBSTORE_DIR${PLAIN}"; return 1; }
+    case "$action" in
+        info) substore_info; return $? ;;
+        backup) substore_backup; return $? ;;
+        remove)
+            read -r -p "${RED}移除 SubStore 容器和网络，保留数据? [y/N]: ${PLAIN}" answer || return 1
+            [[ "$answer" =~ ^[Yy]$ ]] || return 0 ;;
+    esac
+    substore_owns_project || { echo -e "${RED}请检查本机 Docker 和项目归属${PLAIN}"; return 1; }
+    case "$action" in
+        status)
+            substore_compose ps -a || return 1
+            if [[ -z "$(substore_compose ps --status running -q sub-store)" ]]; then
+                echo -e "${YELLOW}SubStore 未运行${PLAIN}"
+                return 0
+            fi
+            substore_check; return $? ;;
+        logs) substore_compose logs --tail 80 --timestamps | sed "s/$SUB_SECRET/[已隐藏]/g"; return "${PIPESTATUS[0]}" ;;
+    esac
+    substore_cron || return 1
+    if [[ "$SUB_LEGACY" == 1 && "$action" != stop && "$action" != remove ]]; then
+        substore_migrate && substore_load || return 1
+    fi
+    case "$action" in
+        start|stop|restart|remove) substore_lock_service && substore_owns_project || return 1 ;;
+    esac
+    case "$action" in
+        migrate) return 0 ;;
+        start) substore_up && substore_setup_hook ;;
+        stop) substore_compose stop && echo -e "${GREEN}SubStore 已停止${PLAIN}" ;;
+        restart) substore_check_tls && substore_compose restart && substore_up && substore_setup_hook ;;
+        update) substore_update ;;
+        access|secret|port) substore_edit "$action" ;;
+        cert) substore_cert_menu ;;
+        remove)
+            substore_compose down && substore_hook remove || return 1
+            echo -e "${GREEN}已移除，选择「启动服务」可恢复${PLAIN}" ;;
+        *) return 1 ;;
+    esac
+)
+
+substore_manage_service() {
+    local option
+    local -a actions=("" status info access secret start stop restart logs backup cert port)
+    if ! substore_load; then
+        echo -e "${RED}未安装或配置有改动，请检查 $SUBSTORE_DIR${PLAIN}"
+        pause_enter_and_clear
+        return 1
+    fi
+    while true; do
+        clear
+        echo -e "${BLUE}✦ SubStore 服务管理 ✦${PLAIN}"
+        zero_menu_items 返回上级 查看状态 登录信息 访问方式 重置密钥 \
+            启动服务 停止服务 重启服务 查看日志 备份数据 证书管理 修改端口
+        option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+        case "$option" in
+            [1-9]|10|11) substore_action "${actions[option]}"; pause_enter_and_clear ;;
+            0) return 0 ;;
+            *) show_invalid_option ;;
+        esac
+    done
+}
+
+substore_menu() {
+    local option back="${1:-返回主页}"
+    umask 077
+    unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
+    if substore_load && [[ "$SUB_LEGACY" == 1 ]]; then
+        substore_action migrate
+        pause_enter_and_clear
+    fi
+    while true; do
+        clear
+        echo -e "${BLUE}✦ SubStore_Ver.1.3 ✦${PLAIN}"
+        zero_menu_items "$back" 安装服务 管理服务 更新内核 删除服务
+        option=$(read_menu_choice "✦ Steins Gate ✦ : ") || return 1
+        case "$option" in
+            1) substore_action install; pause_enter_and_clear ;;
+            2) substore_manage_service ;;
+            3) substore_action update; pause_enter_and_clear ;;
+            4) substore_action remove; pause_enter_and_clear ;;
+            0) return 0 ;;
+            *) show_invalid_option ;;
+        esac
+    done
+}
+
 # BEGIN ZERO_VOLTO_MODULE
 volto_emit_manager_script() {
     cat <<'__ZERO_VOLTO_MANAGER_SCRIPT_V1__'
@@ -12854,7 +13567,7 @@ volto_emit_manager_script() {
 # Surge：https://manual.nssurge.com/policies/masque.html
 # shellcheck disable=SC2016
 
-VOLTO_MANAGER_VERSION="1.0.26"
+VOLTO_MANAGER_VERSION="1.0.27"
 VOLTO_SOURCE="${BASH_SOURCE[0]}"
 VOLTO_DIR="/etc/volto"
 VOLTO_BIN="/usr/local/bin/volto"
@@ -13294,8 +14007,14 @@ choose_certificate() {
         return 0
     fi
     for cert in /etc/cert/*.crt; do [[ -f "$cert" ]] && files+=("$cert"); done
-    for ((i=0; i<${#files[@]}; i++)); do menu_items "$((i+1)). ${files[$i]}" >&2; done
-    menu_items '0. 自定义证书路径' >&2
+    local count=${#files[@]} width=1 number
+    if (( count > 10 )); then width=${#count}; fi
+    for ((i=0; i<count; i++)); do
+        printf -v number '%0*d' "$width" "$((i+1))"
+        menu_items "$number. ${files[$i]}" >&2
+    done
+    printf -v number '%*d' "$width" 0
+    menu_items "$number. 自定义证书路径" >&2
     read -r -p "$(prompt_text '选择已有证书 [默认 0]: ')" selected || return 1
     selected=$(norm_choice "${selected:-0}")
     if [[ "$selected" == 0 ]]; then
@@ -15179,10 +15898,11 @@ main_menu() {
         echo -e "${GREEN}  13.${PLAIN}配置SingBox"
         echo -e "${GREEN}  14.${PLAIN}配置FireWall"
         echo -e "${GREEN}  15.${PLAIN}配置WhatsApp"
-        echo -e "${GREEN}  16.${PLAIN}配置WireProxy"
-        echo -e "${GREEN}  17.${PLAIN}配置WarpStack"
+        echo -e "${GREEN}  16.${PLAIN}配置SubStore"
+        echo -e "${GREEN}  17.${PLAIN}配置WireProxy"
+        echo -e "${GREEN}  18.${PLAIN}配置WarpStack"
         echo -e "${GREEN}   0.${PLAIN}退出ByeBye"
-        choice=$(read_menu_choice "✦ Choice [0-17] ✦ : ") || break
+        choice=$(read_menu_choice "✦ Choice [0-18] ✦ : ") || break
         case "$choice" in
             1)  linux_update ;;
             2)  linux_clean ;;
@@ -15199,8 +15919,9 @@ main_menu() {
             13) singbox_menu ;;
             14) configure_firewall ;;
             15) run_subshell_menu waapp_menu "WhatsApp" ;;
-            16) run_subshell_menu wireproxy_menu "WireProxy" ;;
-            17) run_subshell_menu warpstack_menu "WarpStack" ;;
+            16) run_subshell_menu substore_menu "SubStore" ;;
+            17) run_subshell_menu wireproxy_menu "WireProxy" ;;
+            18) run_subshell_menu warpstack_menu "WarpStack" ;;
             0)
                 clear
                 echo -e "${BLUE}「命运石之扉の选择,El Psy Kongroo」${PLAIN}"
